@@ -1,0 +1,45 @@
+name: Bug report
+description: Something doesn't work as expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: macOS 15.5
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App version
+      description: Shown in Settings → About.
+      placeholder: 1.0.0 (42)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac model
+      description: Apple menu → About This Mac.
+      placeholder: Mac mini (M4 Pro, 2024)
+    validations:
+      required: true
+  - type: textarea
+    id: displays
+    attributes:
+      label: Monitors and connections
+      description: Each monitor's model and how it is connected (USB-C, DisplayPort, HDMI, dock or adapter).
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: Diagnostics
+      description: Output of `/Applications/EasyDisplaySwitcher.app/Contents/MacOS/EasyDisplaySwitcher --diagnose`.
+      render: text
