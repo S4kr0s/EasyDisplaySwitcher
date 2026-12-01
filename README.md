@@ -58,6 +58,12 @@ it asks once whether to check for updates automatically. You can check by hand w
 in the panel header (shown when an update is available), **Check for Updates…** in the right-click
 menu of the menu bar icon, or **Settings → General**, where automatic checks can be turned off.
 
+### Uninstall
+
+Turn off **Launch at login** in **Settings → General**, quit EasyDisplaySwitcher and move it to the Trash.
+To remove your inputs, presets and shortcuts too, delete
+`~/Library/Application Support/EasyDisplaySwitcher`.
+
 ## Privacy
 
 EasyDisplaySwitcher has no accounts, analytics or telemetry. It talks to your monitors over the
