@@ -18,7 +18,8 @@ protocol DisplayDevice: AnyObject, Sendable {
 
 /// Where displays come from. Blocking; called on `DDCDevice.queue`.
 protocol DisplaySource: Sendable {
-    func scan() -> DisplayScan
+    /// `chosen`: switching methods the user picked, by display key (see `Config.chosenProtocols`).
+    func scan(chosen: [String: InputProtocol]) -> DisplayScan
 }
 
 struct DisplayScan {

@@ -1202,4 +1202,86 @@ extension DiagnosticsFieldsTests {
         #expect(try String(contentsOf: destination.appendingPathComponent("config.json"), encoding: .utf8) == "new")
         #expect(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("config.json").path)) // kept for recovery
     }
+
+    // MARK: LG alternate method
+
+    /// The setup found in the field: an LG on standard codes, LG values added by hand, a preset on a standard port
+    /// and the seeded Back to Mac on the 0x00 the monitor reports.
+    private func lgSetup(_ sandbox: Sandbox) -> (AppState, FakeSource, FakeDevice) {
+        var saved = Config()
+        var inputs = InputNames.defaults(for: .mccs)
+        inputs.append(InputLabel(code: 0x00, name: "Input 0x00", hidden: true))
+        inputs.append(InputLabel(code: 0xD0, name: "This Mac"))
+        saved.displays["GSM-1-1"] = DisplayConfig(key: "GSM-1-1", productName: "LG HDR 4K", inputs: inputs, inputProtocol: .mccs)
+        saved.presets = [Preset(name: "PC", targets: ["GSM-1-1": 0x12]), Preset(name: "Back to Mac", targets: ["GSM-1-1": 0x00])]
+        sandbox.store.save(saved)
+        let monitor = FakeDevice("GSM-1-1", port: "dispext1", name: "LG HDR 4K", current: nil)
+        let source = FakeSource([monitor])
+        return (makeState(source, sandbox: sandbox), source, monitor)
+    }
+
+    @Test func pickingLGSwapsInputsTranslatesPresetsAndRescans() {
+        let sandbox = Sandbox()
+        let (state, source, monitor) = lgSetup(sandbox)
+        let scans = source.scans
+        state.setInputProtocol(.lg, for: "GSM-1-1")
+        let display = state.config.displays["GSM-1-1"]!
+        #expect(display.inputProtocol == .lg)
+        #expect(display.inputs.map(\.code) == [0x90, 0x91, 0xD0, 0xD1, 0xD2])
+        #expect(display.inputs.first { $0.code == 0xD0 }?.name == "This Mac") // the user's own LG entry
+        #expect(state.config.presets.map { $0.targets["GSM-1-1"] } == [0x91, 0x00]) // HDMI 2; 0x00 has no LG twin
+        #expect(source.scans == scans + 1)
+        #expect(source.lastChosen == ["GSM-1-1": .lg])
+        #expect(monitor.inputProtocol == .lg)
+        state.apply(state.config.presets[0])
+        #expect(monitor.writes == [0x91])
+        // The pick is saved: the next launch scans with it.
+        #expect(sandbox.store.load().chosenProtocols == ["GSM-1-1": .lg])
+    }
+
+    @Test func goingBackToStandardTranslatesBack() {
+        let sandbox = Sandbox()
+        let (state, _, monitor) = lgSetup(sandbox)
+        state.setInputProtocol(.lg, for: "GSM-1-1")
+        state.setInputProtocol(.mccs, for: "GSM-1-1")
+        #expect(state.config.displays["GSM-1-1"]?.inputProtocol == .mccs)
+        #expect(state.config.displays["GSM-1-1"]?.inputs.map(\.code) == InputNames.defaults(for: .mccs).map(\.code))
+        #expect(state.config.presets.map { $0.targets["GSM-1-1"] } == [0x12, 0x00])
+        #expect(monitor.inputProtocol == .mccs)
+    }
+
+    @Test func aGigabyteMonitorCantBeSetToLG() {
+        let sandbox = Sandbox()
+        let monitor = FakeDevice("GBT-1-1", port: "dispext0", protocol: .gigabyte, current: 2)
+        let state = makeState(FakeSource([monitor]), sandbox: sandbox)
+        state.setInputProtocol(.lg, for: "GBT-1-1")
+        #expect(state.config.displays["GBT-1-1"]?.inputProtocol == .gigabyte)
+        #expect(monitor.inputProtocol == .gigabyte)
+    }
+
+    @Test func capabilityCodesDontLandInAnLGList() {
+        let sandbox = Sandbox()
+        let held = HeldWork()
+        let monitor = FakeDevice("GSM-1-1", port: "dispext1", current: nil)
+        monitor.caps = "vcp(60( 11 12 0F 00))"
+        let state = makeState(FakeSource([monitor]), sandbox: sandbox, executor: held.executor)
+        held.runIO(); held.runMain() // the scan is applied; the read and the capabilities probe are queued
+        held.runIO() // both run: their standard-code results wait on main
+        state.setInputProtocol(.lg, for: "GSM-1-1") // picked before those results land
+        held.runMain()
+        held.runIO(); held.runMain() // the scan with LG's method
+        #expect(state.config.displays["GSM-1-1"]?.inputs.map(\.code) == [0x90, 0x91, 0xD0, 0xD1, 0xD2])
+    }
+
+    @Test func anLGSwitchSaysNothingUnlessTheSendFails() {
+        let sandbox = Sandbox()
+        let (state, _, monitor) = lgSetup(sandbox)
+        state.setInputProtocol(.lg, for: "GSM-1-1")
+        state.lastAction = nil
+        state.setInput(0x91, on: "GSM-1-1") // sent, the monitor doesn't report its input: normal for LG
+        #expect(state.lastAction == nil)
+        monitor.writeSucceeds = false
+        state.setInput(0xD0, on: "GSM-1-1")
+        #expect(state.lastAction?.contains("Couldn’t send") == true)
+    }
 }

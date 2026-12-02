@@ -32,7 +32,9 @@
 "Input %u" = "Eingang %u";
 "Input name" = "Name des Eingangs";
 "Inputs" = "Eingänge";
+"LG alternate (VCP 0xF4)" = "LG-Alternative (VCP 0xF4)";
 "Launch at login" = "Bei Anmeldung starten";
+"Many newer LG monitors ignore the standard command and switch only with LG’s. Try it if the monitor doesn’t change input. It replaces this display’s inputs." = "Viele neuere LG-Monitore ignorieren den Standardbefehl und schalten nur mit dem von LG um. Probiere ihn aus, wenn der Monitor den Eingang nicht wechselt. Er ersetzt die Eingänge dieses Bildschirms.";
 "Monitor reports %@" = "Monitor meldet %@";
 "Monitor reports %@ (added)" = "Monitor meldet %@ (hinzugefügt)";
 "Name" = "Name";

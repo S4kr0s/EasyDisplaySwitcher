@@ -84,10 +84,18 @@ private struct DisplayDetail: View {
                     TextField("Name", text: binding.customName, prompt: Text(binding.wrappedValue.productName))
                         .labelsHidden()
                 }
-                LabeledContent("Switching method",
-                               value: binding.wrappedValue.inputProtocol == .gigabyte
-                                   ? String(localized: "Gigabyte vendor command")
-                                   : String(localized: "Standard DDC/CI (VCP 0x60)"))
+                if binding.wrappedValue.inputProtocol == .gigabyte {
+                    LabeledContent("Switching method", value: String(localized: "Gigabyte vendor command"))
+                } else {
+                    Picker("Switching method", selection: Binding(get: { state.inputProtocol(of: key) },
+                                                                  set: { state.setInputProtocol($0, for: key) })) {
+                        Text("Standard DDC/CI (VCP 0x60)").tag(InputProtocol.mccs)
+                        Text("LG alternate (VCP 0xF4)").tag(InputProtocol.lg)
+                    }
+                    Text("Many newer LG monitors ignore the standard command and switch only with LG’s. Try it if the monitor doesn’t change input. It replaces this display’s inputs.")
+                        .font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             DashboardCard(String(localized: "Inputs"), systemImage: "rectangle.connected.to.line.below") {
                 ForEach(binding.inputs) { $input in

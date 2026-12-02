@@ -140,8 +140,9 @@ final class AppState: ObservableObject {
         refreshGeneration += 1
         let generation = refreshGeneration
         let source = source
+        let chosen = config.chosenProtocols
         executor.io {
-            let scan = source.scan()
+            let scan = source.scan(chosen: chosen)
             self.executor.main {
                 MainActor.assumeIsolated {
                     guard generation == self.refreshGeneration else { return }
@@ -290,6 +291,8 @@ final class AppState: ObservableObject {
             self.executor.main {
                 MainActor.assumeIsolated {
                     self.capabilityCodes[key] = .some(codes)
+                    // The user may have picked LG's method meanwhile: these are standard codes.
+                    guard self.inputProtocol(of: key) == .mccs else { return }
                     codes?.forEach { self.addInput($0, to: key, hidden: $0 < 0x0F) }
                 }
             }
@@ -300,32 +303,50 @@ final class AppState: ObservableObject {
     /// swap its input list and translate preset targets. Never downgrades automatically, since a
     /// failed vendor probe may just be a busy bus.
     private func migrateToGigabyte(_ key: String) {
-        // One assignment, so one save: a quit between the protocol flag and the presets would leave MCCS targets
-        // that a later launch, seeing the flag, would send as Gigabyte values.
-        var next = config
-        next.displays[key]?.inputProtocol = .gigabyte
-        if let old = next.displays[key]?.inputs {
-            next.displays[key]?.inputs = Self.gigabyteInputs(from: old)
-        }
-        for index in next.presets.indices {
-            if let code = next.presets[index].targets[key] {
-                next.presets[index].targets[key] = InputNames.gigabyteValue(forMCCS: code)
-            }
-        }
-        config = next
-        // A retry still pending was planned with the MCCS codes the preset had when it was applied.
-        if let code = pendingRetry?.targets[key] {
-            pendingRetry?.targets[key] = InputNames.gigabyteValue(forMCCS: code)
+        // A target with no Gigabyte value is dropped: an MCCS code sent as a Gigabyte value would pick another port.
+        switchProtocol(of: key, to: .gigabyte, target: { InputNames.translate($0, from: .mccs, to: .gigabyte) }) {
+            $0.inputs = Self.inputs(from: $0.inputs, was: .mccs, now: .gigabyte)
         }
     }
 
-    /// Gigabyte's inputs, keeping what the user set on the MCCS inputs they translate from: a name the user gave
-    /// (not the generated one) and hiding (when every input that maps to it was hidden).
-    static func gigabyteInputs(from old: [InputLabel]) -> [InputLabel] {
-        InputNames.defaults(for: .gigabyte).map { input in
+    /// Moves a display to another protocol in one assignment, so one save: a quit between the protocol flag and the
+    /// presets would leave targets in the old codes that a later launch, seeing the flag, would send in the new
+    /// ones. `target` translates a preset target (nil drops it); `edit` swaps the display's other settings.
+    private func switchProtocol(of key: String, to proto: InputProtocol, target: (UInt16) -> UInt16?,
+                                edit: (inout DisplayConfig) -> Void) {
+        guard var display = config.displays[key] else { return }
+        display.inputProtocol = proto
+        edit(&display)
+        var next = config
+        next.displays[key] = display
+        for index in next.presets.indices {
+            if let code = next.presets[index].targets[key] { next.presets[index].targets[key] = target(code) }
+        }
+        config = next
+        // A retry still pending was planned with the codes the preset had when it was applied.
+        if let code = pendingRetry?.targets[key] { pendingRetry?.targets[key] = target(code) }
+    }
+
+    /// The user picked another switching method in Settings (standard or LG's; Gigabyte's is detected, never
+    /// picked). Swaps the input list for the new method's, translates preset targets of the ports that map one to
+    /// one, and scans again so the monitor is talked to the new way.
+    func setInputProtocol(_ proto: InputProtocol, for key: String) {
+        let old = inputProtocol(of: key)
+        guard proto != old, proto != .gigabyte, old != .gigabyte, config.displays[key] != nil else { return }
+        switchProtocol(of: key, to: proto, target: { InputNames.translate($0, from: old, to: proto) ?? $0 }) { display in
+            display.inputs = Self.inputs(from: display.inputs, was: old, now: proto)
+        }
+        refresh()
+    }
+
+    /// Standard and LG keep an existing label with the same code. Otherwise a renamed port keeps its name,
+    /// and the input is hidden when every input it translates from was.
+    static func inputs(from old: [InputLabel], was oldProto: InputProtocol, now proto: InputProtocol) -> [InputLabel] {
+        InputNames.defaults(for: proto).map { input in
+            if proto != .gigabyte, let same = old.first(where: { $0.code == input.code }) { return same }
             var input = input
-            let sources = old.filter { InputNames.gigabyteValue(forMCCS: $0.code) == input.code }
-            if let renamed = sources.first(where: { $0.name != InputNames.name($0.code, protocol: .mccs) }) {
+            let sources = old.filter { InputNames.translate($0.code, from: oldProto, to: proto) == input.code }
+            if let renamed = sources.first(where: { $0.name != InputNames.name($0.code, protocol: oldProto) }) {
                 input.name = renamed.name
             }
             if !sources.isEmpty, sources.allSatisfy(\.hidden) { input.hidden = true }
@@ -464,6 +485,9 @@ final class AppState: ObservableObject {
     private func report(_ outcome: SwitchOutcome, code: UInt16, model base: String, port: String, action: Int) {
         DDCDevice.log.notice("Switch \(port, privacy: .public) to \(code, privacy: .public): \(String(describing: outcome), privacy: .public)")
         guard let key = displays.first(where: { $0.device.baseKey == base && $0.device.port == port })?.key else { return }
+        // A method that doesn't report the input would end every switch unconfirmed and say so. A model that does
+        // answer still gets "switched" or "didn't switch".
+        if outcome == .unconfirmed, !inputProtocol(of: key).reportsInput { return }
         guard let message = outcome.message(display: displayName(key), requested: inputName(code, for: key),
                                             actual: { self.inputName($0, for: key) }) else { return }
         // While a warning is on show, a late result of an older action doesn't replace it, and within one action

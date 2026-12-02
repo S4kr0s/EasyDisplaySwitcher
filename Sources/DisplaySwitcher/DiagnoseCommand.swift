@@ -37,7 +37,8 @@ enum DiagnoseCommand {
         lines.append("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
         lines.append("Model: \(hardwareModel())")
         lines.append("Language: \(Bundle.main.preferredLocalizations.first ?? "?")")
-        let scan = LiveDisplaySource().scan()
+        // The switching methods picked in Settings, so a display set to LG's command is probed with it.
+        let scan = LiveDisplaySource().scan(chosen: ConfigStore().load().chosenProtocols)
         let entries = DisplayKeys.assign(scan.devices.map { ($0.baseKey, $0.port) })
         lines.append("Inventory: ddc=\(scan.inventory.ddcCount) external=\(scan.inventory.externalCount) builtIn=\(scan.inventory.hasBuiltIn)")
         if let message = scan.inventory.message { lines.append("Message: \(message)") }

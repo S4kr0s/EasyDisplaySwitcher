@@ -181,7 +181,7 @@ import Testing
         // A silent monitor on a fresh config: its capabilities probe times out, then its input is read.
         let device = DDCDevice(key: "DEL-1-1", productName: "Monitor", port: "dispext0", vendor: "DEL", service: NSObject())
         var sends = 0
-        device.testTransport = (send: { _ in sends += 1; return .timedOut }, receive: { _ in .timedOut })
+        device.testTransport = (send: { _, _ in sends += 1; return .timedOut }, receive: { _, _ in .timedOut })
         #expect(device.capabilities() == nil)
         guard case .failed = device.readInput() else { Issue.record("expected .failed"); return }
         #expect(sends == 1) // one multi-second timeout on the shared queue, not two
@@ -195,5 +195,90 @@ import Testing
                                             receive: { _ in receives += 1; return .failed }, pause: { _ in })
         guard case .failed = result else { Issue.record("expected .failed, got \(result)"); return }
         #expect(receives == 4)
+    }
+}
+
+@Suite(.serialized) struct LGInputTests {
+    @Test func packetsMatchM1ddc() {
+        // m1ddc `set input-alt 208`: 84 03 F4 00 D0, checksum 0x6E ^ 0x50 ^ every byte before it.
+        #expect(DDCDevice.packet([0x03, 0xF4, 0x00, 0xD0], address: 0x50) == [0x84, 0x03, 0xF4, 0x00, 0xD0, 0x9D])
+        // The standard path is unchanged: VCP 0x60 = 0x0F from 0x51.
+        #expect(DDCDevice.packet([0x03, 0x60, 0x00, 0x0F], address: 0x51) == [0x84, 0x03, 0x60, 0x00, 0x0F, 0xD7])
+    }
+
+    /// `key`: a model of its own for a test that reads, since a model that didn't answer isn't read again.
+    private func device(_ chosen: [String: InputProtocol], port: String = "dispext1", key: String = "GSM-30544-1",
+                        timesOut: Bool = false)
+        -> (DDCDevice, sends: () -> [([UInt8], UInt32)], receives: () -> [UInt32]) {
+        let device = DDCDevice(key: key, productName: "LG HDR 4K", port: port, vendor: "GSM", service: NSObject())
+        device.apply(chosen: chosen)
+        var sends: [([UInt8], UInt32)] = []
+        var receives: [UInt32] = []
+        // Like the LG this was found on: no reply on the alternate address (all zeros).
+        device.testTransport = (send: { sends.append(($0, $1)); return .sent },
+                                receive: { count, address in
+                                    receives.append(address)
+                                    return timesOut ? .timedOut : .reply([UInt8](repeating: 0, count: count))
+                                })
+        return (device, { sends }, { receives })
+    }
+
+    @Test func lgSwitchesWithF4FromTheAlternateAddress() {
+        let (device, sends, _) = device(["GSM-30544-1": .lg])
+        #expect(device.inputProtocol == .lg)
+        #expect(device.writeInput(0xD1) == .sent)
+        #expect(sends().map(\.0) == [[0x03, 0xF4, 0x00, 0xD1], [0x03, 0xF4, 0x00, 0xD1]]) // sent twice
+        #expect(sends().allSatisfy { $0.1 == 0x50 })
+    }
+
+    @Test func lgReadsOnTheAlternateAddressAndGivesUpAfterTwoTries() {
+        let (device, sends, receives) = device(["GSM-2-2": .lg], key: "GSM-2-2")
+        guard case .failed = device.readInput() else { Issue.record("expected .failed"); return }
+        #expect(sends().map(\.0) == [[0x01, 0xF4], [0x01, 0xF4]])
+        #expect(receives() == [0x50, 0x50])
+        // The model didn't answer: a later scan's device for it doesn't ask again.
+        let (rescanned, again, _) = self.device(["GSM-2-2": .lg], key: "GSM-2-2")
+        guard case .failed = rescanned.readInput() else { Issue.record("expected .failed"); return }
+        #expect(again().isEmpty)
+    }
+
+    @Test func aTimedOutLGReadIsAskedAgain() {
+        // A timeout (the monitor left this Mac) says nothing about the model.
+        let (device, _, _) = device(["GSM-3-3": .lg], key: "GSM-3-3", timesOut: true)
+        _ = device.readInput()
+        let (rescanned, sends, _) = self.device(["GSM-3-3": .lg], key: "GSM-3-3")
+        _ = rescanned.readInput()
+        #expect(sends().count == 2)
+    }
+
+    @Test func aDetectedGigabyteProtocolStays() {
+        #expect(InputProtocol.resolved(detected: .gigabyte, baseKey: "GBT-1-1", port: "dispext0",
+                                       chosen: ["GBT-1-1": .lg]) == .gigabyte)
+        #expect(InputProtocol.resolved(detected: .mccs, baseKey: "X-1-1", port: "dispext0",
+                                       chosen: ["X-1-1": .gigabyte]) == .mccs)
+    }
+
+    @Test func standardInputWriteUsesAddress0x51() {
+        let (device, sends, _) = device([:])
+        #expect(device.inputProtocol == .mccs)
+        device.writeInput(0x0F)
+        #expect(sends().map(\.0).first == [0x03, 0x60, 0x00, 0x0F])
+        #expect(sends().allSatisfy { $0.1 == 0x51 })
+    }
+
+    @Test func aPortKeyPickWinsOverTheModelKey() {
+        let (onPort, _, _) = device(["GSM-30544-1": .mccs, "GSM-30544-1@dispext1": .lg])
+        #expect(onPort.inputProtocol == .lg)
+        let (otherPort, _, _) = device(["GSM-30544-1@dispext1": .lg], port: "dispext0")
+        #expect(otherPort.inputProtocol == .mccs)
+    }
+
+    @Test func onlyOneToOnePortsTranslate() {
+        #expect(InputNames.translate(0x0F, from: .mccs, to: .lg) == 0xD0)
+        #expect(InputNames.translate(0x12, from: .mccs, to: .lg) == 0x91)
+        #expect(InputNames.translate(0x1B, from: .mccs, to: .lg) == nil) // USB-C is 0xD1 or 0xD2 by model
+        #expect(InputNames.translate(0x90, from: .lg, to: .mccs) == 0x11)
+        #expect(InputNames.translate(0x11, from: .mccs, to: .gigabyte) == 0)
+        #expect(InputNames.translate(0x13, from: .mccs, to: .gigabyte) == nil)
     }
 }
