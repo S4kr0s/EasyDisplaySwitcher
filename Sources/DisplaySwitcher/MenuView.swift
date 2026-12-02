@@ -87,7 +87,8 @@ private struct DisplaySection: View {
         let inputs = state.visibleInputs(for: display.id)
         MenuSection(title: state.displayConfig(display.id)?.displayName ?? display.device.productName,
                     symbol: "display") {
-            if display.status == .refused || display.status == .failed {
+            // A method that doesn't report the input would always show the warning, for a problem the user can't fix.
+            if display.status == .refused || display.status == .failed, state.inputProtocol(of: display.id).reportsInput {
                 Text("This monitor doesn’t report its input. You can still send a switch command.")
                     .font(EasyTokens.hint).foregroundStyle(EasyTokens.warn)
                     .fixedSize(horizontal: false, vertical: true)

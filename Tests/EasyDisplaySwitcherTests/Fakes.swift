@@ -5,7 +5,9 @@ final class FakeDevice: DisplayDevice, @unchecked Sendable {
     let baseKey: String
     let productName: String
     let port: String
-    let inputProtocol: InputProtocol
+    /// The protocol the scan detected; `inputProtocol` is that or the user's pick (see `FakeSource.scan`).
+    let detectedProtocol: InputProtocol
+    private(set) var inputProtocol: InputProtocol
     /// The input the monitor is on; nil means it doesn't answer reads.
     var current: UInt16?
     var refusesReads = false
@@ -20,6 +22,7 @@ final class FakeDevice: DisplayDevice, @unchecked Sendable {
         self.baseKey = baseKey
         self.port = port
         productName = name
+        detectedProtocol = proto
         inputProtocol = proto
         self.current = current
     }
@@ -53,17 +56,26 @@ final class FakeDevice: DisplayDevice, @unchecked Sendable {
     }
 
     func capabilities() -> String? { caps }
+
+    /// What `DDCDevice.apply(chosen:)` does for a real monitor.
+    func apply(chosen: [String: InputProtocol]) {
+        inputProtocol = InputProtocol.resolved(detected: detectedProtocol, baseKey: baseKey, port: port, chosen: chosen)
+    }
 }
 
 final class FakeSource: DisplaySource, @unchecked Sendable {
     var devices: [FakeDevice]
     var inventory: DisplayInventory?
     private(set) var scans = 0
+    /// The picks the last scan got.
+    private(set) var lastChosen: [String: InputProtocol] = [:]
 
     init(_ devices: [FakeDevice]) { self.devices = devices }
 
-    func scan() -> DisplayScan {
+    func scan(chosen: [String: InputProtocol]) -> DisplayScan {
         scans += 1
+        lastChosen = chosen
+        devices.forEach { $0.apply(chosen: chosen) }
         return DisplayScan(devices: devices,
                            inventory: inventory ?? DisplayInventory(ddcCount: devices.count, externalCount: devices.count))
     }

@@ -16,13 +16,35 @@ enum VCP {
     /// Gigabyte/Realtek vendor extension: Set/Get VCP 0xE0 with a sub-code byte.
     static let gigabyteVendor: UInt8 = 0xE0
     static let gigabyteSource: UInt8 = 0x2D
+    /// LG's input select, sent from the alternate source address (`DDCDevice.lgDataAddress`).
+    static let lgInput: UInt8 = 0xF4
 }
 
 /// How a display's input is switched. Gigabyte monitors ignore writes to VCP 0x60 but accept their
 /// own vendor command (VCP 0xE0, sub-code 0x2D: 0 HDMI 1, 1 HDMI 2, 2 DP, 3 USB-C).
+/// Many newer LG monitors also ignore VCP 0x60 and switch only on VCP 0xF4 from source address 0x50 (m1ddc's
+/// `input-alt`). Their input can't be read back: an LG HDR 4K (GSM 30544) on DisplayPort and on HDMI 2 gave no
+/// reply to VCP 0xF4 from 0x50, a fixed 0x06 for VCP 0xF4 from 0x51 and a fixed 0x00 for VCP 0x60 (ddcutil issue
+/// #404 reports the same fixed 0x06 on another LG). So the method can't be detected either: the user picks it in
+/// Settings.
 enum InputProtocol: String, Codable {
     case mccs
     case gigabyte
+    case lg
+
+    /// False when a read that brings no input is the normal case, not a fault: the menu and the switch report
+    /// don't warn about it.
+    var reportsInput: Bool { self != .lg }
+
+    /// The protocol a monitor uses: the user's pick for its port key, else for its model key, else `detected`. A
+    /// detected Gigabyte protocol stays, and Gigabyte is never a pick: it is the only one such a monitor takes.
+    static func resolved(detected: InputProtocol, baseKey: String, port: String,
+                         chosen: [String: InputProtocol]) -> InputProtocol {
+        guard detected != .gigabyte,
+              let pick = chosen[DisplayKeys.qualified(baseKey, port: port)] ?? chosen[baseKey],
+              pick != .gigabyte else { return detected }
+        return pick
+    }
 }
 
 enum DDCReadResult {
@@ -52,12 +74,16 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
 
     /// Detected protocols by display key; only touched on `queue`.
     private static var detectedProtocols: [String: InputProtocol] = [:]
+    /// Models whose LG input read got no valid reply (see `readInput`); only touched on `queue`.
+    private static var unansweredLGReads: Set<String> = []
 
     /// All I2C traffic goes through one serial queue; monitors dislike interleaved transactions.
     static let queue = DispatchQueue(label: "ddc.io", qos: .userInitiated)
 
     private static let chip: UInt32 = 0x37
-    private static let dataAddress: UInt32 = 0x51
+    static let dataAddress: UInt32 = 0x51
+    /// The alternate source address LG's input command needs; LG drops it from 0x51.
+    static let lgDataAddress: UInt32 = 0x50
 
     /// EasyKit's diagnostics log (subsystem = bundle ID), so Copy Diagnostics includes these lines.
     static var log: Logger { Diagnostics.logger }
@@ -72,8 +98,8 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
 
     // MARK: Enumeration
 
-    /// Blocking; call on `queue`.
-    static func enumerate() -> [DDCDevice] {
+    /// Blocking; call on `queue`. `chosen`: protocols the user picked, by display key (`<base>@<port>` or `<base>`).
+    static func enumerate(chosen: [String: InputProtocol] = [:]) -> [DDCDevice] {
         let attributes = framebufferAttributes()
         var devices: [DDCDevice] = []
         var iterator = io_iterator_t()
@@ -98,6 +124,7 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
             }
             let device = DDCDevice(key: key, productName: name, port: port, vendor: vendor, service: av)
             device.detectProtocol()
+            device.apply(chosen: chosen)
             devices.append(device)
         }
         return devices.sorted { $0.port < $1.port }
@@ -141,6 +168,11 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         }
     }
 
+    /// The user's pick for this monitor, if any (see `InputProtocol.resolved`).
+    func apply(chosen: [String: InputProtocol]) {
+        inputProtocol = InputProtocol.resolved(detected: inputProtocol, baseKey: baseKey, port: port, chosen: chosen)
+    }
+
     // MARK: DDC/CI
 
     private static func checksum(_ initial: UInt8, _ bytes: some Sequence<UInt8>) -> UInt8 {
@@ -168,29 +200,37 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         }
     }
 
-    private func sendTwice(_ payload: [UInt8]) -> WriteResult {
-        Self.sendTwice(send: { sendTimed(payload) }, pause: { usleep($0) })
+    private func sendTwice(_ payload: [UInt8], address: UInt32 = DDCDevice.dataAddress) -> WriteResult {
+        Self.sendTwice(send: { sendTimed(payload, address: address) }, pause: { usleep($0) })
     }
 
-    /// Tests replace the I2C calls with these (a send of a payload, a read of a byte count).
-    var testTransport: (send: ([UInt8]) -> SendResult, receive: (Int) -> ReceiveResult)?
+    /// Tests replace the I2C calls with these (a send of a payload, a read of a byte count, each with the I2C data
+    /// address it goes to).
+    var testTransport: (send: ([UInt8], UInt32) -> SendResult, receive: (Int, UInt32) -> ReceiveResult)?
 
     /// The port timed out since this scan found it (or since the last switch): reads skip it, since each costs
     /// seconds on the shared queue. A switch tries again; a new scan makes a new device.
     private var silent = false
 
-    private func sendTimed(_ payload: [UInt8]) -> SendResult {
-        let result = send(payload)
+    private func sendTimed(_ payload: [UInt8], address: UInt32) -> SendResult {
+        let result = send(payload, address: address)
         if result == .timedOut { silent = true }
         return result
     }
 
-    private func send(_ payload: [UInt8]) -> SendResult {
-        if let testTransport { return testTransport.send(payload) }
+    /// The bytes on the wire for `payload` from source `address`: length, payload, then a checksum over the
+    /// destination (0x6E), the source and every byte before it.
+    static func packet(_ payload: [UInt8], address: UInt32) -> [UInt8] {
         var packet = [UInt8(0x80 | payload.count)] + payload
-        packet.append(Self.checksum(0x6E ^ UInt8(Self.dataAddress), packet))
+        packet.append(checksum(0x6E ^ UInt8(address), packet))
+        return packet
+    }
+
+    private func send(_ payload: [UInt8], address: UInt32) -> SendResult {
+        if let testTransport { return testTransport.send(payload, address) }
+        var packet = Self.packet(payload, address: address)
         let start = Date()
-        let result = IOAVServiceWriteI2C(service, Self.chip, Self.dataAddress, &packet, UInt32(packet.count))
+        let result = IOAVServiceWriteI2C(service, Self.chip, address, &packet, UInt32(packet.count))
         guard result != kIOReturnSuccess else { return .sent }
         let elapsed = Date().timeIntervalSince(start)
         Self.log.error("I2C write failed on \(self.port, privacy: .public) after \(elapsed, format: .fixed(precision: 2), privacy: .public)s: 0x\(String(UInt32(bitPattern: result), radix: 16), privacy: .public)")
@@ -198,17 +238,17 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     }
 
     /// A read that fails only after `timeoutThreshold` timed out like a write does: the monitor stopped answering.
-    private func receive(_ count: Int) -> ReceiveResult {
-        let result = receiveI2C(count)
+    private func receive(_ count: Int, address: UInt32) -> ReceiveResult {
+        let result = receiveI2C(count, address: address)
         if case .timedOut = result { silent = true }
         return result
     }
 
-    private func receiveI2C(_ count: Int) -> ReceiveResult {
-        if let testTransport { return testTransport.receive(count) }
+    private func receiveI2C(_ count: Int, address: UInt32) -> ReceiveResult {
+        if let testTransport { return testTransport.receive(count, address) }
         var reply = [UInt8](repeating: 0, count: count)
         let start = Date()
-        guard IOAVServiceReadI2C(service, Self.chip, Self.dataAddress, &reply, UInt32(count)) == kIOReturnSuccess else {
+        guard IOAVServiceReadI2C(service, Self.chip, address, &reply, UInt32(count)) == kIOReturnSuccess else {
             let elapsed = Date().timeIntervalSince(start)
             Self.log.error("I2C read failed on \(self.port, privacy: .public) after \(elapsed, format: .fixed(precision: 2), privacy: .public)s")
             return elapsed >= Self.timeoutThreshold ? .timedOut : .failed
@@ -217,15 +257,16 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     }
 
     /// Blocking; call on `DDCDevice.queue`.
-    func read(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4) -> DDCReadResult {
+    func read(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4,
+              address: UInt32 = DDCDevice.dataAddress) -> DDCReadResult {
         guard !silent else { return .failed }
-        let (result, sawNull) = Self.readVCP(code, subCode: subCode, attempts: attempts, send: sendTimed,
-                                             receive: receive, pause: { usleep($0) })
+        let (result, sawNull) = Self.readVCP(code, subCode: subCode, attempts: attempts,
+                                             send: { self.sendTimed($0, address: address) },
+                                             receive: { self.receive($0, address: address) }, pause: { usleep($0) })
         if case .value = result { return result }
         Self.log.notice("VCP 0x\(String(code, radix: 16), privacy: .public) read on \(self.port, privacy: .public): \(sawNull ? "refused (null message)" : "no valid reply", privacy: .public)")
         return result
     }
-
     /// The VCP read loop, apart from the I2C calls so tests can drive it. Retries dropped or garbled replies;
     /// gives up at once on a timeout (a write's or a read's), since each one costs seconds on the shared queue.
     static func readVCP(_ code: UInt8, subCode: UInt8?, attempts: Int, send: ([UInt8]) -> SendResult,
@@ -258,9 +299,9 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     /// Blocking; call on `DDCDevice.queue`. Writes are sent twice since a dropped packet is silent
     /// and VCP sets are idempotent.
     @discardableResult
-    func write(_ code: UInt8, value: UInt16) -> WriteResult {
+    func write(_ code: UInt8, value: UInt16, address: UInt32 = DDCDevice.dataAddress) -> WriteResult {
         let payload: [UInt8] = [0x03, code, UInt8(value >> 8), UInt8(value & 0xFF)]
-        return sendTwice(payload)
+        return sendTwice(payload, address: address)
     }
 
     /// Current input code in this display's protocol (blocking).
@@ -272,6 +313,16 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
             return result
         case .gigabyte:
             return read(VCP.gigabyteVendor, subCode: VCP.gigabyteSource)
+        case .lg:
+            // The LG this was written for doesn't answer here (see `InputProtocol`); a model that does gets its
+            // switches confirmed. A model that gave no valid reply isn't asked again until the next launch: each
+            // read holds the shared queue about 200 ms and logs a line, at every scan and switch.
+            guard !Self.unansweredLGReads.contains(baseKey) else { return .failed }
+            let result = read(VCP.lgInput, attempts: 2, address: Self.lgDataAddress)
+            if case .value(let current, let max) = result { return .value(current: current & 0xFF, max: max) }
+            // A timeout (the monitor left this Mac) says nothing about the model: only a reply that wasn't one does.
+            if !silent { Self.unansweredLGReads.insert(baseKey) }
+            return result
         }
     }
 
@@ -285,13 +336,16 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         case .gigabyte:
             let payload: [UInt8] = [0x03, VCP.gigabyteVendor, VCP.gigabyteSource, 0x00, UInt8(code & 0xFF)]
             return sendTwice(payload)
+        case .lg:
+            return write(VCP.lgInput, value: code, address: Self.lgDataAddress)
         }
     }
 
     /// Reads the MCCS capabilities string (blocking).
     func capabilities() -> String? {
         guard !silent else { return nil }
-        return Self.readCapabilities(send: sendTimed, receive: receive, pause: { usleep($0) })
+        return Self.readCapabilities(send: { self.sendTimed($0, address: Self.dataAddress) },
+                                     receive: { self.receive($0, address: Self.dataAddress) }, pause: { usleep($0) })
     }
 
     /// The capabilities read loop, apart from the I2C calls so tests can drive it. A timeout ends it at once (each
@@ -352,18 +406,43 @@ enum InputNames {
 
     static let gigabyte: [UInt16: String] = [0: "HDMI 1", 1: "HDMI 2", 2: "DisplayPort", 3: "USB-C"]
 
-    static func defaults(for proto: InputProtocol) -> [InputLabel] {
+    /// LG's VCP 0xF4 values (m1ddc's `input-alt`). Which one a USB-C port takes varies by model: 0xD1 on some,
+    /// 0xD2 on others.
+    static let lg: [UInt16: String] = [0x90: "HDMI 1", 0x91: "HDMI 2", 0xD0: "DisplayPort 1",
+                                       0xD1: "DisplayPort 2 / USB-C", 0xD2: "USB-C"]
+    /// Standard MCCS code -> LG value, for the ports that map one to one. USB-C doesn't: it is 0xD1 or 0xD2.
+    static let lgForMCCS: [UInt16: UInt16] = [0x0F: 0xD0, 0x10: 0xD1, 0x11: 0x90, 0x12: 0x91]
+
+    /// The input names a protocol knows, by code.
+    static func table(for proto: InputProtocol) -> [UInt16: String] {
         switch proto {
-        case .mccs: return common.map { InputLabel(code: $0, name: name($0)) }
-        case .gigabyte: return gigabyte.keys.sorted().map { InputLabel(code: $0, name: gigabyte[$0]!) }
+        case .mccs: return standard
+        case .gigabyte: return gigabyte
+        case .lg: return lg
         }
     }
 
-    static func name(_ code: UInt16, protocol proto: InputProtocol = .mccs) -> String {
-        switch proto {
-        case .mccs: return standard[code] ?? String(localized: "Input \(String(format: "0x%02X", code))")
-        case .gigabyte: return gigabyte[code] ?? String(localized: "Input \(code)")
+    /// The same port's code in another protocol, or nil when there is no clear one.
+    static func translate(_ code: UInt16, from old: InputProtocol, to new: InputProtocol) -> UInt16? {
+        if old == new { return code }
+        switch (old, new) {
+        case (.mccs, .gigabyte): return gigabyteValue(forMCCS: code)
+        case (.mccs, .lg): return lgForMCCS[code]
+        case (.lg, .mccs): return lgForMCCS.first { $0.value == code }?.key
+        default: return nil
         }
+    }
+
+    static func defaults(for proto: InputProtocol) -> [InputLabel] {
+        // The standard table lists every MCCS code; only the common digital ones are offered.
+        let codes = proto == .mccs ? common : table(for: proto).keys.sorted()
+        return codes.map { InputLabel(code: $0, name: name($0, protocol: proto)) }
+    }
+
+    static func name(_ code: UInt16, protocol proto: InputProtocol = .mccs) -> String {
+        if let known = table(for: proto)[code] { return known }
+        return proto == .gigabyte ? String(localized: "Input \(code)")
+                                  : String(localized: "Input \(String(format: "0x%02X", code))")
     }
 
     /// Best-effort translation of an MCCS input code to the Gigabyte vendor value (for migrating presets).
@@ -378,8 +457,8 @@ enum InputNames {
 
 /// The real displays: DDC/CI devices on the Apple Silicon display path plus what Core Graphics sees.
 struct LiveDisplaySource: DisplaySource {
-    func scan() -> DisplayScan {
-        let devices = DDCDevice.enumerate()
+    func scan(chosen: [String: InputProtocol]) -> DisplayScan {
+        let devices = DDCDevice.enumerate(chosen: chosen)
         return DisplayScan(devices: devices, inventory: .current(ddcCount: devices.count))
     }
 }

@@ -49,6 +49,12 @@ struct Preset: Codable, Identifiable, Hashable {
 struct Config: Codable {
     var displays: [String: DisplayConfig] = [:]
     var presets: [Preset] = []
+
+    /// The switching methods the user picked, by display key. Only LG's is a pick: standard is the default and
+    /// Gigabyte's is detected.
+    var chosenProtocols: [String: InputProtocol] {
+        displays.compactMapValues { $0.inputProtocol == .lg ? .lg : nil }
+    }
 }
 
 /// Reads and writes `config.json`. Tests point it at a temporary folder.
