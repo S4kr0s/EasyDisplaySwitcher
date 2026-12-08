@@ -1,0 +1,14 @@
+# Release helper scenarios (scripts/test-release-scripts.sh), one TAP result per scenario.
+# The signed branch (build.sh --release --no-notarize) needs a Developer ID Application identity on the worker;
+# without one the script fails unless --skip-signing is passed (then reported as skipped, not passed).
+# ui slot: the script launches the packaged app (scripts/check-localization.sh).
+id: easydisplayswitcher.release
+name: Release script scenarios
+kind: e2e
+targets: [mac]
+slots: ui
+setup: []
+runner: {adapter: generic, cwd: ., command: scripts/test-release-scripts.sh --tap easytests.tap, tap: easytests.tap}
+shard: none
+budget: {tests: 50m}
+# trigger off until the Mac mini is free for triggered runs (decision 2 in the status report)
