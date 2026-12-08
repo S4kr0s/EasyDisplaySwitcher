@@ -1,0 +1,12 @@
+# Manual: needs two identical physical DDC/CI monitors on one Mac. Never run by an agent (it switches real inputs).
+# trigger off: manual checklist
+id: easydisplayswitcher.twins
+name: Two identical physical displays
+kind: manual
+targets: [mac]
+setup: []
+manual:
+  - key: twins
+    instruction: Save distinct input presets for two identical monitors. Apply one, disconnect its target during retry, reconnect and inspect the physical inputs.
+    expect: Only the assigned monitor switches. A missing or ambiguous target is reported without switching its twin.
+budget: {tests: 20m}
