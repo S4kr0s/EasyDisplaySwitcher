@@ -14,7 +14,8 @@ SwiftPM executable (macOS 15+, Apple Silicon) that switches monitor inputs over 
   `Resources/{en,de}.lproj/Localizable.strings`. Run it after changing UI text.
 - `scripts/check-localization.sh [app]`: launches the packaged app with `-AppleLanguages` de and en (`--localization`)
   and checks its strings come out in that language.
-- `scripts/test-release-scripts.sh`: release helpers and `.github/workflows/release.yml` checks.
+- `scripts/test-release-scripts.sh`: release helpers and `.github/workflows/release.yml` checks. Without a Developer ID
+  identity in the keychain it fails; `--skip-signing` leaves the signed branch out on purpose and reports it as skipped.
 - `EasyDisplaySwitcher --diagnose [--write-current]` prints displays, DDC replies and a hotkey check, then exits.
   Use it to compare a signed bundle with `.build/debug/EasyDisplaySwitcher`.
 
