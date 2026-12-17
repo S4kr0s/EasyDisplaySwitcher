@@ -17,28 +17,28 @@ for lang in de en; do
   python3 - "$lang" "$app" "$out" <<'PY' || failures=$((failures + 1))
 import json, subprocess, sys
 lang, app, out = sys.argv[1:]
-def table(name, language=lang):
+def table(name, language):
     path = f"{app}/Contents/Resources/{language}.lproj/{name}.strings"
     return json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path]))
-strings, info = table("Localizable"), table("InfoPlist")
+def samples(language):
+    strings = table("Localizable", language)
+    keys = ["Back to Mac", "Add preset", "Dismiss", "Check for Updates…"]
+    values = {key: strings[key] for key in keys}
+    values["copyright"] = table("InfoPlist", language)["NSHumanReadableCopyright"]
+    values["⌃Space"] = "⌃" + strings["Space"]
+    return values
+
+try:
+    expected = samples(lang)
+    english = samples("en") if lang != "en" else {}
+except KeyError as error:
+    sys.exit(f"{lang}: missing sample {error}")
 got = dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
-want = {"language": lang, "easykit": lang, "copyright": info["NSHumanReadableCopyright"]}
-# Every sample must be in the table: a missing one is a failure, not a skipped check.
-missing = [key for key in ["Back to Mac", "Add preset", "Dismiss", "Check for Updates…", "Space"] if key not in strings]
-for key in missing: print(f"{lang}: {key!r} is missing from {lang}.lproj/Localizable.strings")
-if missing: sys.exit(1)
-for key in ["Back to Mac", "Add preset", "Dismiss", "Check for Updates…"]: want[key] = strings[key]
-# A recorded shortcut is saved as "⌃Space" and shown with the key name in the app's language.
-want["⌃Space"] = "⌃" + strings["Space"]
+want = {"language": lang, "easykit": lang, **expected}
 bad = [f"{key}: got {got.get(key)!r}, want {value!r}" for key, value in want.items() if got.get(key) != value]
 # The expected text comes from the bundle's own tables: an English table packaged as German would match itself.
 # German must differ from English for every sample (none of them is the same word in both languages).
-if lang != "en":
-    english = {"copyright": table("InfoPlist", "en")["NSHumanReadableCopyright"]}
-    english_strings = table("Localizable", "en")
-    for key in ["Back to Mac", "Add preset", "Dismiss", "Check for Updates…"]: english[key] = english_strings.get(key, key)
-    english["⌃Space"] = "⌃" + english_strings.get("Space", "Space")
-    bad += [f"{key}: {value!r} is the English text" for key, value in english.items() if want.get(key) == value]
+bad += [f"{key}: {value!r} is the English text" for key, value in english.items() if expected[key] == value]
 for line in bad: print(f"{lang}: {line}")
 print(f"{lang}: " + ("ok" if not bad else "wrong language") + f" ({len(want)} checks)")
 sys.exit(1 if bad else 0)

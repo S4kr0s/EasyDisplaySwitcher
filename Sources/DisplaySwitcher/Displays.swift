@@ -21,6 +21,11 @@ protocol DisplaySource: Sendable {
     func scan() -> DisplayScan
 }
 
+extension DisplayDevice {
+    /// Stable while a twin arrives or leaves and the saved key changes.
+    var flightKey: String { DisplayKeys.qualified(baseKey, port: port) }
+}
+
 struct DisplayScan {
     var devices: [any DisplayDevice]
     var inventory: DisplayInventory
@@ -95,12 +100,11 @@ enum DisplayKeys {
 
     static func qualified(_ base: String, port: String) -> String { "\(base)\(separator)\(port)" }
 
-    /// Splits `<base>@dispextN` into its parts; nil for a plain key.
+    private static let suffix = #/@(dispext[0-9]+)\z/#
+
     static func split(_ key: String) -> (base: String, port: String)? {
-        guard let at = key.lastIndex(of: separator) else { return nil }
-        let port = String(key[key.index(after: at)...])
-        guard port.range(of: #"^dispext\d+$"#, options: .regularExpression) != nil else { return nil }
-        return (String(key[..<at]), port)
+        guard let match = key.firstMatch(of: suffix) else { return nil }
+        return (String(key[..<match.range.lowerBound]), String(match.1))
     }
 
     /// Identical monitors get port-qualified keys. A monitor left alone keeps its port key when `known` (saved

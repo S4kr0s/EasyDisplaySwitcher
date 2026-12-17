@@ -13,6 +13,8 @@ swift build --scratch-path "$work/build" -Xswiftc -emit-localized-strings \
 fi
 python3 - "$1" Resources/en.lproj/Localizable.strings Resources/de.lproj/Localizable.strings <<'PY'
 import glob, json, os, re, subprocess, sys
+def plist(path):
+    return json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path]))
 folder, *files = sys.argv[1:]
 # Only the app's own sources; EasyKit's strings live in EasyKit's bundle.
 self_test = folder == "--self-test"
@@ -97,8 +99,8 @@ for name in sorted(os.listdir("Sources/DisplaySwitcher")):
     if not name.endswith(".swift"): continue
     for number, line in findings(open(f"Sources/DisplaySwitcher/{name}").read()):
         print(f"Sources/DisplaySwitcher/{name}:{number}: label isn't localizable: {line}"); ok = False
-for path in files:
-    table = json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path]))
+tables = [plist(path) for path in files]
+for path, table in zip(files, tables):
     missing = sorted(source - table.keys())
     stale = sorted(table.keys() - source)
     for key in missing: print(f"{path}: missing {key!r}"); ok = False
@@ -106,18 +108,18 @@ for path in files:
     for key, value in table.items():
         if specs(key) != specs(value):
             print(f"{path}: format specifiers differ for {key!r}"); ok = False
-english, *others = [json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path])) for path in files]
+english, *others = tables
 for path, table in zip(files[1:], others):
     for key in untranslated(english, table): print(f"{path}: {key!r} is the English text"); ok = False
 # Info.plist values the system shows (Finder's Get Info, the About panel): each language translates them.
-plist = json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", "Resources/Info.plist"]))
+info = plist("Resources/Info.plist")
 shown = ["NSHumanReadableCopyright"]
 for path in [f.replace("Localizable.strings", "InfoPlist.strings") for f in files]:
     if not os.path.exists(path): print(f"{path}: missing (needed for {', '.join(shown)})"); ok = False; continue
-    table = json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path]))
+    table = plist(path)
     for key in shown:
         if key not in table: print(f"{path}: missing {key!r}"); ok = False
-    for key in table.keys() - plist.keys(): print(f"{path}: {key!r} isn't in Info.plist"); ok = False
+    for key in table.keys() - info.keys(): print(f"{path}: {key!r} isn't in Info.plist"); ok = False
 print(f"{len(source)} source strings; " + ("all translated" if ok else "problems above"))
 sys.exit(0 if ok else 1)
 PY

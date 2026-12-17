@@ -12,25 +12,38 @@ final class HotKeyCenter: HotKeyRegistering {
     static let shared = HotKeyCenter()
     static let signature = OSType(0x4453_5754) // 'DSWT'
 
-    private var refs: [EventHotKeyRef] = []
-    private var actions: [UInt32: () -> Void] = [:]
-    private var handlerInstalled = false
+    // One Carbon handler per application. Never reuse an index as an event ID after rebinding.
+    private static var installed = false
+    private static var nextID: UInt32 = 0
+    private static var actions: [UInt32: () -> Void] = [:]
+    private var refs: [UInt32: EventHotKeyRef] = [:]
+    var registeredID: UInt32? { refs.keys.first }
+
+    deinit { unregister() }
+
+    private func unregister() {
+        for (id, ref) in refs {
+            Self.actions[id] = nil
+            let status = UnregisterEventHotKey(ref)
+            if status != noErr { DDCDevice.log.error("Shortcut removal failed: \(status)") }
+        }
+        refs.removeAll()
+    }
 
     @discardableResult
     func register(_ bindings: [(HotKey, () -> Void)]) -> Set<Int> {
-        installHandlerIfNeeded()
-        refs.forEach { UnregisterEventHotKey($0) }
-        refs.removeAll()
-        actions.removeAll()
+        unregister()
+        guard !bindings.isEmpty, let target = GetApplicationEventTarget(),
+              Self.installHandler(on: target) else { return Set(bindings.indices) }
         var refused: Set<Int> = []
         for (index, binding) in bindings.enumerated() {
-            let id = UInt32(index + 1)
+            Self.nextID &+= 1
+            let id = EventHotKeyID(signature: Self.signature, id: Self.nextID)
             var ref: EventHotKeyRef?
-            let hotKeyID = EventHotKeyID(signature: HotKeyCenter.signature, id: id)
-            let status = RegisterEventHotKey(binding.0.keyCode, binding.0.carbonModifiers, hotKeyID, GetApplicationEventTarget(), 0, &ref)
+            let status = RegisterEventHotKey(binding.0.keyCode, binding.0.carbonModifiers, id, target, 0, &ref)
             if status == noErr, let ref {
-                refs.append(ref)
-                actions[id] = binding.1
+                refs[id.id] = ref
+                Self.actions[id.id] = binding.1
             } else {
                 refused.insert(index)
                 DDCDevice.log.notice("Shortcut \(binding.0.label, privacy: .public) refused: \(status, privacy: .public)")
@@ -39,20 +52,20 @@ final class HotKeyCenter: HotKeyRegistering {
         return refused
     }
 
-    private func installHandlerIfNeeded() {
-        guard !handlerInstalled else { return }
-        handlerInstalled = true
+    private static func installHandler(on target: EventTargetRef) -> Bool {
+        if installed { return true }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
-            var hotKeyID = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
-                              MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
-            let id = hotKeyID.id
-            // Carbon delivers hot-key events on the main thread; the action itself defers its work to a Task.
-            if Thread.isMainThread { MainActor.assumeIsolated { HotKeyCenter.shared.actions[id]?() } }
-            else { DispatchQueue.main.async { HotKeyCenter.shared.actions[id]?() } }
+        installed = InstallEventHandler(target, { _, event, _ in
+            var key = EventHotKeyID()
+            guard let event, GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                  nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr,
+                  key.signature == HotKeyCenter.signature else { return OSStatus(eventNotHandledErr) }
+            let id = key.id
+            if Thread.isMainThread { HotKeyCenter.actions[id]?() }
+            else { DispatchQueue.main.async { HotKeyCenter.actions[id]?() } }
             return noErr
-        }, 1, &spec, nil, nil)
+        }, 1, &spec, nil, nil) == noErr
+        return installed
     }
 
     // MARK: Recording helpers

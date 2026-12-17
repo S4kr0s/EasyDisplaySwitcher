@@ -37,6 +37,7 @@ struct EasyDisplaySwitcherApp: App {
         }
         return Settings {
             SettingsView()
+                .onDisappear { AppState.shared.flushConfig() }
                 .navigationTitle("EasyDisplaySwitcher Settings")
                 .environmentObject(AppState.shared)
                 .environment(\.locale, MetricFormat.appLocale)
@@ -58,9 +59,6 @@ private final class StatusItemController: NSObject, NSApplicationDelegate {
         terminationSignal = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         terminationSignal?.setEventHandler { NSApp.terminate(nil) }
         terminationSignal?.resume()
-        _ = AppServices.updater   // starts Sparkle's scheduled checks in release builds
-
-        let state = AppState.shared
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.item = item
         let button = item.button
@@ -72,6 +70,10 @@ private final class StatusItemController: NSObject, NSApplicationDelegate {
         button?.action = #selector(statusItemClicked)
         button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
+        DispatchQueue.main.async {
+            _ = AppState.shared
+            _ = AppServices.updater
+        }
         let settings = { [weak self] in
             self?.panel?.close()
             self?.showSettings?()
@@ -79,12 +81,14 @@ private final class StatusItemController: NSObject, NSApplicationDelegate {
         let panel = FloatingPanelController { [weak button] in
             let height = button?.window?.screen?.visibleFrame.height
             MenuView(openSettings: settings, maxBodyHeight: height.map { max(0, $0 - 130) })
-                .environmentObject(state)
+                .environmentObject(AppState.shared)
                 .environment(\.locale, MetricFormat.appLocale)
         }
         panel.onSettings = settings
         self.panel = panel
     }
+
+    func applicationWillTerminate(_ notification: Notification) { AppState.shared.flushConfig() }
 
     /// Click opens the panel; right-click (or Control-click) shows the app menu.
     @objc private func statusItemClicked() {

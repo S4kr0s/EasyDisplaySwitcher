@@ -2,6 +2,13 @@ import EasyKit
 import EasyUpdater
 import SwiftUI
 
+extension Text {
+    func hint(warning: Bool = false) -> some View {
+        font(EasyTokens.hint).foregroundStyle(warning ? EasyTokens.warn : EasyTokens.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct MenuView: View {
     @EnvironmentObject var state: AppState
     let openSettings: () -> Void
@@ -17,35 +24,25 @@ struct MenuView: View {
                     .help("Refresh displays")
             }
         } content: {
-            if state.showsLegacyLoginNotice {
-                LegacyLoginNotice()
-            }
+            if state.showsLegacyLoginNotice { LegacyLoginNotice() }
             if let message = state.inventory.message {
-                Text(message)
-                    .font(EasyTokens.hint)
-                    .foregroundStyle(state.displays.isEmpty ? EasyTokens.inkSecondary : EasyTokens.warn)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(message).hint(warning: !state.displays.isEmpty)
             }
-            ForEach(state.displays) { display in
-                DisplaySection(display: display)
-            }
+            ForEach(state.displays) { DisplaySection(display: $0) }
             if !state.config.presets.isEmpty {
                 MenuSection(title: String(localized: "Presets"), symbol: "bolt") {
                     ForEach(state.config.presets) { preset in
                         MenuRow(title: preset.name, shortcut: preset.hotKey?.shownLabel) { state.apply(preset) }
                         if let problem = state.hotKeyProblems[preset.id] {
-                            Text(problem.message)
-                                .font(EasyTokens.hint).foregroundStyle(EasyTokens.warn)
-                                .fixedSize(horizontal: false, vertical: true)
+                            Text(problem.message).hint(warning: true)
                         }
                     }
                 }
             }
             if let message = state.lastAction {
-                Text(message).font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                Text(message).hint()
             }
         }
-        .onAppear { state.refresh() }
     }
 }
 
@@ -78,21 +75,15 @@ private struct DisplaySection: View {
     @EnvironmentObject var state: AppState
     let display: LiveDisplay
 
-    private var current: UInt16? {
-        if case .input(let code) = display.status { return code }
-        return nil
-    }
-
     var body: some View {
+        let current = display.status.input
         let inputs = state.visibleInputs(for: display.id)
-        MenuSection(title: state.displayConfig(display.id)?.displayName ?? display.device.productName,
-                    symbol: "display") {
+        MenuSection(title: state.displayName(display.id), symbol: "display") {
             if display.status == .refused || display.status == .failed {
                 Text("This monitor doesn’t report its input. You can still send a switch command.")
-                    .font(EasyTokens.hint).foregroundStyle(EasyTokens.warn)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .hint(warning: true)
             } else if display.status == .reading {
-                Text("Reading input…").font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                Text("Reading input…").hint()
             }
             ForEach(inputs) { input in
                 MenuRow(title: input.name, checked: current == input.code) {

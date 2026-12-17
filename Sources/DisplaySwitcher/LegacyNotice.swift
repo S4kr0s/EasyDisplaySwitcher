@@ -36,10 +36,11 @@ enum LegacyNotice {
     /// came over.
     @MainActor static func migrate(oldDomain: String = oldBundleID, newDomain: String, legacy: URL, destination: URL,
                         defaults: UserDefaults = .standard) throws {
-        let hadLegacyData = hasLegacyData(defaults: defaults, legacyFolder: legacy, oldDomain: oldDomain)
         let moved = try moveLegacyFolder(legacy: legacy, destination: destination)
         let firstRun = try LegacyMigration.run(oldDomain: oldDomain, newDomain: newDomain)
-        if moved || (firstRun && hadLegacyData) { defaults.set(true, forKey: migratedKey) }
+        if moved || (firstRun && hasLegacyData(defaults: defaults, legacyFolder: legacy, oldDomain: oldDomain)) {
+            defaults.set(true, forKey: migratedKey)
+        }
     }
 
     /// Nothing when the new folder already has a configuration: both stay for recovery. Otherwise the old folder

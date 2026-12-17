@@ -6,7 +6,7 @@ import EasyUpdater
 /// `--diagnose` or the tests, so they don't start Sparkle.
 @MainActor
 enum AppServices {
-    static let repository = URL(string: "https://github.com/S4kr0s/EasyDisplaySwitcher")!
+    static let repository = URL(string: "https://github.com/S4kr0s/EasyDisplaySwitcher") ?? Bundle.main.bundleURL
 
     /// Sparkle runs only in builds whose Info.plist has `SUFeedURL` and `SUPublicEDKey` (release builds).
     static let updater = AppUpdater()

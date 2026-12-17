@@ -108,7 +108,7 @@ final class HeldWork: @unchecked Sendable {
 }
 
 extension DisplayExecutor {
-    static let immediate = DisplayExecutor(io: { $0() }, ioAfter: { _, work in work() }, main: { $0() })
+    static let immediate = DisplayExecutor(io: { $0() }, ioAfter: { _, work in work() }, main: { $0() }, debounce: 0)
 }
 
 /// A config folder and a defaults domain that disappear after the test.

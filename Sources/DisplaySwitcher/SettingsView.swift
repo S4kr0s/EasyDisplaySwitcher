@@ -66,6 +66,24 @@ private struct DisplaysTab: View {
     }
 }
 
+// SwiftUI can query a row after removal, reordering or a protocol change. Resolve by identity
+// on every access. Late writes must never recreate a display or edit the row that replaced it.
+extension AppState {
+    func displayBinding(_ key: String) -> Binding<DisplayConfig> {
+        Binding(get: { self.config.displays[key] ?? DisplayConfig(key: key, productName: key) },
+                set: { if self.config.displays[key] != nil { self.config.displays[key] = $0 } })
+    }
+}
+
+extension Binding {
+    func row<Item: Identifiable>(_ item: Item) -> Binding<Item> where Value == [Item] {
+        Binding<Item>(get: { wrappedValue.first { $0.id == item.id } ?? item }, set: { value in
+            guard let index = wrappedValue.firstIndex(where: { $0.id == item.id }) else { return }
+            wrappedValue[index] = value
+        })
+    }
+}
+
 private struct DisplayDetail: View {
     @EnvironmentObject var state: AppState
     let key: String
@@ -73,11 +91,8 @@ private struct DisplayDetail: View {
     @State private var readResult: String?
     @State private var readWarning = false
 
-    private var binding: Binding<DisplayConfig> {
-        Binding(get: { state.config.displays[key]! }, set: { state.config.displays[key] = $0 })
-    }
-
     var body: some View {
+        let binding = state.displayBinding(key)
         SettingsPage {
             DashboardCard(String(localized: "Display"), systemImage: "display") {
                 LabeledContent("Name") {
@@ -90,12 +105,13 @@ private struct DisplayDetail: View {
                                    : String(localized: "Standard DDC/CI (VCP 0x60)"))
             }
             DashboardCard(String(localized: "Inputs"), systemImage: "rectangle.connected.to.line.below") {
-                ForEach(binding.inputs) { $input in
+                ForEach(binding.wrappedValue.inputs) { input in
+                    let row = binding.inputs.row(input)
                     HStack {
-                        Toggle("Show \(input.name) in menu", isOn: Binding(get: { !input.hidden }, set: { input.hidden = !$0 }))
+                        Toggle("Show \(input.name) in menu", isOn: Binding(get: { !row.wrappedValue.hidden }, set: { row.wrappedValue.hidden = !$0 }))
                             .labelsHidden().toggleStyle(.checkbox)
                         Text(InputNames.hex(input.code, protocol: binding.wrappedValue.inputProtocol ?? .mccs)).monospaced().foregroundStyle(EasyTokens.inkSecondary)
-                        TextField("Input name", text: $input.name).labelsHidden()
+                        TextField("Input name", text: row.name).labelsHidden()
                         Button {
                             binding.wrappedValue.inputs.removeAll { $0.code == input.code }
                         } label: { Image(systemName: "minus.circle") }
@@ -113,7 +129,7 @@ private struct DisplayDetail: View {
                     }
                 }
                 Text("Checked inputs appear in the menu. To discover an input code, select the input on your monitor, then read its current input.")
-                    .font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                    .hint()
                 HStack {
                     Button("Read current input") {
                         readWarning = false
@@ -134,9 +150,7 @@ private struct DisplayDetail: View {
                         }
                     }
                     if let readResult {
-                        Text(readResult)
-                            .font(EasyTokens.hint)
-                            .foregroundStyle(readWarning ? EasyTokens.warn : EasyTokens.inkSecondary)
+                        Text(readResult).hint(warning: readWarning)
                     }
                 }
             }
@@ -151,11 +165,12 @@ private struct PresetsTab: View {
 
     var body: some View {
         SettingsPage {
-            ForEach($state.config.presets) { $preset in
+            ForEach(state.config.presets) { preset in
+                let row = $state.config.presets.row(preset)
                 DashboardCard(String(localized: "Preset"), systemImage: "keyboard") {
                     HStack {
-                        TextField("Name", text: $preset.name)
-                        HotKeyRecorder(hotKey: $preset.hotKey)
+                        TextField("Name", text: row.name)
+                        HotKeyRecorder(hotKey: row.hotKey)
                         Button {
                             state.config.presets.removeAll { $0.id == preset.id }
                         } label: { Image(systemName: "trash") }
@@ -168,8 +183,8 @@ private struct PresetsTab: View {
                     }
                     ForEach(state.config.displays.values.sorted { $0.displayName < $1.displayName }, id: \.key) { display in
                         Picker(display.displayName, selection: Binding<UInt16?>(
-                            get: { preset.targets[display.key] },
-                            set: { preset.targets[display.key] = $0 })) {
+                            get: { row.wrappedValue.targets[display.key] },
+                            set: { row.wrappedValue.targets[display.key] = $0 })) {
                             Text("Don’t change").tag(UInt16?.none)
                             ForEach(display.inputs.filter { !$0.hidden || preset.targets[display.key] == $0.code }) { input in
                                 Text(input.name).tag(UInt16?.some(input.code))
@@ -187,7 +202,7 @@ private struct PresetsTab: View {
                 state.config.presets.append(Preset(name: String(localized: "Preset \(number)")))
             }
             Text("A preset switches several displays at once. Give it a global shortcut, e.g. ⌃⌥⌘M to bring every display back to the Mac.")
-                .font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                .hint()
         }
     }
 }
@@ -225,6 +240,7 @@ struct HotKeyRecorder: View {
             }
             return nil
         }
+        if monitor == nil { stop() }
     }
 
     private func stop() {
@@ -266,12 +282,15 @@ private struct GeneralTab: View {
                     CopyDiagnosticsButton(fields: { AppServices.diagnosticsFields() })
                 }
                 Text("EasyDisplaySwitcher sends nothing about you. It only checks GitHub for updates.")
-                    .font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                    .hint()
             }
             DashboardCard(String(localized: "Configuration"), systemImage: "folder") {
-                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([state.configFileURL]) }
+                Button("Show in Finder") {
+                    state.flushConfig()
+                    NSWorkspace.shared.activateFileViewerSelecting([state.configFileURL])
+                }
                 Text("Enable DDC/CI in your monitor’s on-screen menu to allow input switching.")
-                    .font(EasyTokens.hint).foregroundStyle(EasyTokens.inkSecondary)
+                    .hint()
             }
         }
     }

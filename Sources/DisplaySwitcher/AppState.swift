@@ -7,6 +7,11 @@ enum DisplayStatus: Equatable {
     case input(UInt16)
     case refused   // DDC null message: DDC/CI probably disabled in the monitor's OSD
     case failed
+
+    var input: UInt16? {
+        if case .input(let code) = self { return code }
+        return nil
+    }
 }
 
 struct LiveDisplay: Identifiable {
@@ -14,7 +19,9 @@ struct LiveDisplay: Identifiable {
     let key: String
     let device: any DisplayDevice
     var status: DisplayStatus
+    var confirmed: DisplayStatus?
     var id: String { key }
+    var entry: DisplayKeys.Entry { .init(key: key, baseKey: device.baseKey, port: device.port) }
 }
 
 /// Why a preset's shortcut doesn't work.
@@ -39,6 +46,8 @@ struct DisplayExecutor: @unchecked Sendable {
     var ioAfter: (TimeInterval, @escaping () -> Void) -> Void
     var main: (@escaping () -> Void) -> Void
 
+    var debounce: TimeInterval = 0.3
+
     static let live = DisplayExecutor(
         io: { DDCDevice.queue.async(execute: $0) },
         ioAfter: { DDCDevice.queue.asyncAfter(deadline: .now() + $0, execute: $1) },
@@ -53,12 +62,18 @@ final class AppState: ObservableObject {
     @Published private(set) var inventory = DisplayInventory()
     @Published var config: Config {
         didSet {
-            store.save(config)
-            if config.presets != oldValue.presets { registerHotKeys() }
+            guard config != oldValue else { return }
+            pendingSave = delayed(replacing: pendingSave) { state in
+                state.writer?.write(state.config, flush: state.executor.debounce == 0)
+            }
+            if !hotKeysPaused, !config.presets.lazy.filter({ $0.hotKey != nil }).elementsEqual(
+                oldValue.presets.lazy.filter { $0.hotKey != nil },
+                by: { $0.id == $1.id && $0.hotKey?.combo == $1.hotKey?.combo }
+            ) { registerHotKeys() }
         }
     }
     @Published var hotKeysPaused = false {
-        didSet { registerHotKeys() }
+        didSet { if hotKeysPaused != oldValue { registerHotKeys() } }
     }
     /// Shortcut problems by preset id.
     @Published private(set) var hotKeyProblems: [UUID: HotKeyProblem] = [:]
@@ -67,40 +82,31 @@ final class AppState: ObservableObject {
     @Published private(set) var showsLegacyLoginNotice: Bool
 
     private let source: any DisplaySource
-    private let store: ConfigStore
+    let configFileURL: URL
+    private let writer: ConfigWriter?
+    private var pendingSave: DispatchWorkItem?
+    private var pendingRefresh: DispatchWorkItem?
     private let hotKeys: any HotKeyRegistering
     private let executor: DisplayExecutor
     private let defaults: UserDefaults
     private var isFirstLaunch: Bool
-    private var capabilityProbed: Set<String> = []
-    /// Targets of the last applied preset that were missing, switched after the next scan (whichever refresh it is).
-    /// A preset's missing targets, the model|port of the displays it switched, and its summary's other notes.
-    /// `summary` is the panel message `apply` showed: the retry replaces only that, not a switch's own report.
-    /// `action` is the preset's action, so retried switches rank their warnings with the rest of the preset.
+    private var probing: [String: String] = [:]
+    /// Retry missing targets once, preserving the original codes, warning priority and switched ports.
     private var pendingRetry: (targets: [String: UInt16], switched: Set<String>, preset: String, ambiguous: [String],
                                summary: String, action: Int)?
-    /// The last input each display reported, so a failed switch can go back to it without another I2C request.
-    private var confirmedStatus: [String: DisplayStatus] = [:]
-    /// The switch warning on show, its severity and the action it belongs to (see `report`).
     private var shownWarning: (message: String, severity: Int, action: Int)?
-    /// Counts user actions (a switch from the panel, a preset): a warning only outranks results of its own action.
     private var actionSerial = 0
-    private var flashSerial = 0
+    private var clearMessage: DispatchWorkItem?
     /// How long a message stays in the panel (tests shorten it).
     var flashDuration: TimeInterval = 6
-    /// Counts switch requests per monitor (model and port, see `flightKey`), so a failure only rolls back when no
-    /// newer request owns the status.
-    private var switchSerial: [String: Int] = [:]
-    /// Switches per monitor (model and port) still waiting for their write or read-back; a scan's read doesn't
-    /// overwrite them.
-    private var switchesInFlight: [String: Int] = [:]
+    /// Older requests may confirm a fallback, but only the latest can report a failure.
+    private var switches: [String: (latest: Int, pending: Int)] = [:]
     /// Input codes from each MCCS display's capabilities string, or nil when it gave none (for Copy Diagnostics).
     private(set) var capabilityCodes: [String: [UInt16]?] = [:]
     private var refreshGeneration = 0
-    /// First launch: the last input each monitor (model, port, protocol) reported, also from a read a newer scan
-    /// superseded, so a newer read with no reply still seeds Back to Mac with it.
+    /// First confirmed Mac input per monitor and protocol, including superseded scans.
     private var firstLaunchInputs: [String: DisplayStatus] = [:]
-    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var changes: AnyCancellable?
 
     init(source: any DisplaySource = LiveDisplaySource(),
          store: ConfigStore = ConfigStore(),
@@ -109,210 +115,208 @@ final class AppState: ObservableObject {
          defaults: UserDefaults = .standard,
          notificationCenter: NotificationCenter = .default,
          workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
-         oldAppInstalled: Bool = LegacyNotice.oldAppInstalled()) {
+         oldAppInstalled: Bool? = nil) {
         self.source = source
-        self.store = store
+        configFileURL = store.fileURL
         self.hotKeys = hotKeys
         self.executor = executor
         self.defaults = defaults
-        isFirstLaunch = !store.exists
-        config = store.load()
-        showsLegacyLoginNotice = LegacyNotice.shouldShow(defaults: defaults, oldAppInstalled: oldAppInstalled)
-        registerHotKeys()
-        // Plugging displays in or out, and waking from sleep, can change which displays answer.
-        let onChange: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+        do {
+            let saved = try store.load()
+            isFirstLaunch = saved == nil
+            let initial = saved ?? Config()
+            config = initial
+            writer = ConfigWriter(saved: initial, save: store.save)
+        } catch {
+            // Never overwrite a file that couldn't be read or backed up.
+            DDCDevice.log.error("Couldn’t read the configuration: \(error.localizedDescription)")
+            isFirstLaunch = false
+            config = Config()
+            writer = nil
         }
-        observers.append((notificationCenter, notificationCenter.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil, using: onChange)))
-        observers.append((workspaceCenter, workspaceCenter.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil, using: onChange)))
+        showsLegacyLoginNotice = LegacyNotice.shouldShow(defaults: defaults, oldAppInstalled: oldAppInstalled ?? false)
+        if oldAppInstalled == nil, !showsLegacyLoginNotice, !defaults.bool(forKey: LegacyNotice.dismissedKey) {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard LegacyNotice.oldAppInstalled() else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.showsLegacyLoginNotice = !self.defaults.bool(forKey: LegacyNotice.dismissedKey)
+                }
+            }
+        }
+        registerHotKeys()
+        changes = notificationCenter.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .merge(with: workspaceCenter.publisher(for: NSWorkspace.screensDidWakeNotification))
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.pendingRefresh = self.delayed(replacing: self.pendingRefresh) { $0.refresh() }
+                }
+            }
         refresh()
     }
 
-    deinit {
-        for (center, token) in observers { center.removeObserver(token) }
+    private func delayed(replacing old: DispatchWorkItem?, after delay: TimeInterval? = nil,
+                         _ action: @escaping (AppState) -> Void) -> DispatchWorkItem {
+        old?.cancel()
+        let work = DispatchWorkItem { [weak self] in if let self { action(self) } }
+        let interval = delay ?? executor.debounce
+        if interval == 0 { work.perform() }
+        else { DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work) }
+        return work
+    }
+
+    func flushConfig() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        writer?.write(config, flush: true)
     }
 
     // MARK: Discovery
 
+    /// Deliver only to a still-live owner. Never retain the state while the I2C bus is blocked.
+    private func deliver<T>(_ apply: @escaping @MainActor (AppState, T) -> Void) -> (T) -> Void {
+        { [weak self, main = executor.main] result in
+            main { [weak self] in
+                MainActor.assumeIsolated { if let self { apply(self, result) } }
+            }
+        }
+    }
+
+    private func runIO<T>(_ work: @escaping () -> T, then: @escaping @MainActor (AppState, T) -> Void) {
+        let finish = deliver(then)
+        executor.io { [weak self] in
+            guard self != nil else { return }
+            finish(work())
+        }
+    }
+
     func refresh() {
+        pendingRefresh?.cancel()
+        pendingRefresh = nil
         refreshGeneration += 1
         let generation = refreshGeneration
-        let source = source
-        executor.io {
-            let scan = source.scan()
-            self.executor.main {
-                MainActor.assumeIsolated {
-                    guard generation == self.refreshGeneration else { return }
-                    self.apply(scan: scan, generation: generation)
-                    self.runPendingRetry()
-                }
-            }
+        runIO(source.scan) { state, scan in
+            guard generation == state.refreshGeneration else { return }
+            state.apply(scan: scan, generation: generation)
+            state.runPendingRetry()
         }
     }
 
     private func apply(scan: DisplayScan, generation: Int) {
         let entries = DisplayKeys.assign(scan.devices.map { ($0.baseKey, $0.port) }, known: Set(config.displays.keys))
-        // By model and port: a twin's key gains or loses its port when the other comes or goes, but it is the same
-        // monitor (its status and the fallback for a failed switch go along). A monitor on another port, or another
-        // model on this port, starts unread and doesn't inherit the old one's last input.
-        var previous: [String: LiveDisplay] = [:]
-        for display in displays { previous[Self.flightKey(display.device.baseKey, display.device.port)] = display }
-        var confirmed: [String: DisplayStatus] = [:]
-        var formerKeys: [String: String] = [:]
-        displays = zip(entries, scan.devices).map { entry, device in
-            let same = previous[Self.flightKey(device.baseKey, device.port)]
-            if let same { formerKeys[entry.key] = same.key }
-            // An input it reported in other codes (it now answers Gigabyte's probe) isn't one in its new codes.
-            let carried = same.flatMap { $0.device.inputProtocol == device.inputProtocol ? $0 : nil }
-            if let carried, let status = confirmedStatus[carried.key] { confirmed[entry.key] = status }
-            return LiveDisplay(key: entry.key, device: device, status: carried?.status ?? .reading)
+        // A twin may change keys. Only carry status across the same model, port and protocol.
+        var next = config
+        let devices = zip(entries, scan.devices).map { entry, device in
+            let previous = currentDisplay(device)
+            let same = previous.flatMap { $0.device.inputProtocol == device.inputProtocol ? $0 : nil }
+            let display = LiveDisplay(key: entry.key, device: device, status: same?.status ?? .reading, confirmed: same?.confirmed)
+            ensureConfig(for: display, formerKey: previous?.key, in: &next)
+            return display
         }
-        confirmedStatus = confirmed
+        displays = devices
         inventory = scan.inventory
-        for display in displays { ensureConfig(for: display, formerKey: formerKeys[display.key]) }
-        readInputs(of: displays.map { ($0.key, $0.device) }, generation: generation)
-    }
-
-    private func readInputs(of devices: [(String, any DisplayDevice)], generation: Int) {
-        executor.io {
-            var results: [(String, String, InputProtocol, DisplayStatus)] = []
-            for (key, device) in devices {
-                results.append((key, device.port, device.inputProtocol, DisplayStatus(device.readInput())))
-            }
-            self.executor.main {
-                MainActor.assumeIsolated {
-                    var read: [String: DisplayStatus] = [:]
-                    for (key, port, proto, status) in results {
-                        // A newer scan gave the key to an identical monitor on another port, or found that the
-                        // monitor takes Gigabyte's codes: not a reply in the codes it now has.
-                        guard let device = self.displays.first(where: { $0.key == key })?.device,
-                              device.port == port, device.inputProtocol == proto else { continue }
-                        read[key] = status
-                        let seedKey = Self.flightKey(device.baseKey, port) + "|\(proto)"
-                        // The first input read is the Mac's: a newer read may already see an input picked since.
-                        if let earlier = self.firstLaunchInputs[seedKey] {
-                            read[key] = earlier
-                        } else if self.isFirstLaunch, case .input = status {
-                            self.firstLaunchInputs[seedKey] = status
-                        }
-                        // Read before a switch of this monitor that is still under way (also one started under
-                        // the key it had before a twin came or went): keep it as the fallback, show the switch.
-                        // A read with no input in it (no reply) isn't a fallback: the last input stays.
-                        if self.switchesInFlight[Self.flightKey(device.baseKey, port), default: 0] > 0 {
-                            if case .input = status { self.confirmedStatus[key] = status }
-                        } else { self.setStatus(status, for: key) }
-                    }
-                    // Seed from the displays this read is about; a stale read leaves it to the newer scan's.
-                    // An empty read seeds an empty preset only while there is still nothing connected.
-                    // A refresh requested since this scan may list other monitors (a twin re-keys this one): its
-                    // read seeds instead.
-                    if self.isFirstLaunch, generation == self.refreshGeneration,
-                       !read.isEmpty || (results.isEmpty && self.displays.isEmpty) {
-                        self.seedDefaultPreset(from: read)
-                    }
-                }
-            }
+        if next != config { config = next }
+        for display in devices where display.device.inputProtocol == .mccs && capabilityCodes[display.key] == nil {
+            if probing[display.key] != display.device.port { probe(display) }
+        }
+        runIO({ devices.map { ($0, DisplayStatus($0.device.readInput())) } }) { state, results in
+            state.applyReads(results, generation: generation)
         }
     }
 
-    /// Switches count per model and port: a re-scan can add or drop the port in a twin's key, or give a key to
-    /// an identical monitor on another port.
-    private static func flightKey(_ model: String, _ port: String) -> String { "\(model)|\(port)" }
+    private func applyReads(_ results: [(LiveDisplay, DisplayStatus)], generation: Int) {
+        var read: [String: DisplayStatus] = [:]
+        for (display, status) in results {
+            let device = display.device, key = display.key
+            guard let current = currentDisplay(device), current.key == key,
+                  current.device.inputProtocol == device.inputProtocol else { continue }
+            // A superseded scan may have seen the Mac's input before the user switched away.
+            let seed = device.flightKey + "|\(device.inputProtocol)"
+            if isFirstLaunch, firstLaunchInputs[seed] == nil, case .input = status { firstLaunchInputs[seed] = status }
+            read[key] = firstLaunchInputs[seed] ?? status
+            record(status, for: current)
+        }
+        if isFirstLaunch, generation == refreshGeneration, !read.isEmpty || (results.isEmpty && displays.isEmpty) {
+            seedDefaultPreset(from: read)
+        }
+    }
 
-    private func setStatus(_ status: DisplayStatus, for key: String) {
-        guard let index = displays.firstIndex(where: { $0.key == key }) else { return }
-        displays[index].status = status
-        // The fallback for a failed switch is the last input the monitor reported: a read without one (no reply,
-        // refused) only replaces another such read.
-        if case .input = status { confirmedStatus[key] = status; return }
-        if case .input = confirmedStatus[key] { return }
-        confirmedStatus[key] = status
+    private func currentDisplay(_ device: any DisplayDevice) -> LiveDisplay? {
+        displays.first { $0.device.baseKey == device.baseKey && $0.device.port == device.port }
+    }
+
+    /// Keep a confirmed input across failed reads. During switches only update the fallback.
+    private func record(_ status: DisplayStatus, for display: LiveDisplay, completing: Bool = false) {
+        guard let index = displays.firstIndex(where: { $0.key == display.key }) else { return }
+        let show = completing || switches[display.device.flightKey] == nil
+        var next = display
+        if show { next.status = status }
+        if case .input = status { next.confirmed = status }
+        else if show, display.confirmed?.input == nil { next.confirmed = status }
+        if next.status != display.status || next.confirmed != display.confirmed { displays[index] = next }
     }
 
     /// `formerKey`: the key this monitor (same model and port) had before this scan.
-    private func ensureConfig(for display: LiveDisplay, formerKey: String? = nil) {
+    private func ensureConfig(for display: LiveDisplay, formerKey: String?, in config: inout Config) {
         let device = display.device
         let key = display.key
         let proto = device.inputProtocol
-        // A plain model key is what legacy presets target, and it resolves to whichever unit of the model is
-        // connected: it needs Gigabyte's values as soon as any unit of the model answers the vendor probe.
-        if proto == .gigabyte, key != device.baseKey, let base = config.displays[device.baseKey],
-           base.inputProtocol != .gigabyte {
-            migrateToGigabyte(device.baseKey)
-        }
-        let name = key == device.baseKey ? device.productName : "\(device.productName) (\(device.port))"
-        // The product name is the app's own (from the monitor, or a fallback in the app's language), not the
-        // user's: it follows the monitor and the language. A user's name is `customName`.
-        if config.displays[key] != nil, config.displays[key]?.productName != name {
-            config.displays[key]?.productName = name
-        }
+        let base = device.baseKey
+        let name = key == base ? device.productName : "\(device.productName) (\(device.port))"
+        // Legacy presets target the plain model, even when both twins are connected.
+        if proto == .gigabyte, key != base { migrateToGigabyte(base, in: &config) }
         if config.displays[key] == nil {
-            // At launch, no scan of this run saw the monitor alone: the model record's last port says which twin
-            // it was.
-            let formerKey = formerKey ?? config.displays[device.baseKey].flatMap {
-                key != device.baseKey && $0.port == device.port && !$0.customName.isEmpty ? device.baseKey : nil
-            }
-            if let formerKey, formerKey != key, var own = config.displays[formerKey] {
-                // The same monitor under a new key (its twin came or went) keeps its own settings, name included.
+            let model = config.displays[base]
+            let previous = formerKey ?? (model?.port == device.port && model?.customName.isEmpty == false ? base : nil)
+            if let previous, previous != key, var own = config.displays[previous] {
+                // A custom name belongs to one monitor. Other twins inherit only the model's labels.
                 own.key = key
-                own.productName = name
                 config.displays[key] = own
-                // The name went with the monitor: the old record stays only as the model's template.
-                config.displays[formerKey]?.customName = ""
+                config.displays[previous]?.customName = ""
             } else {
-                // An identical twin starts from the saved settings of its model, so renamed inputs carry over. A
-                // saved record without a protocol is from before Gigabyte support: its codes are MCCS.
-                // A Gigabyte template doesn't fit a unit whose vendor probe failed this scan: it writes MCCS codes
-                // (it moves to Gigabyte's once its probe answers).
-                let template = key == device.baseKey ? nil : config.displays[device.baseKey]
-                    .flatMap { proto == .mccs && $0.inputProtocol == .gigabyte ? nil : $0 }
-                config.displays[key] = DisplayConfig(
-                    key: key, productName: name,
+                let template = model.flatMap { proto == .mccs && $0.inputProtocol == .gigabyte ? nil : $0 }
+                config.displays[key] = DisplayConfig(key: key, productName: name,
                     inputs: template?.inputs ?? InputNames.defaults(for: proto),
                     inputProtocol: template.map { $0.inputProtocol ?? .mccs } ?? proto)
             }
         }
-        if key == device.baseKey, config.displays[key]?.port != device.port {
-            config.displays[key]?.port = device.port
-        }
-        // Also for a twin whose template was saved before its model answered Gigabyte's probe.
-        if proto == .gigabyte, config.displays[key]?.inputProtocol != .gigabyte {
-            migrateToGigabyte(key)
-        }
-        guard proto == .mccs, !capabilityProbed.contains(key) else { return }
-        capabilityProbed.insert(key)
-        executor.io {
-            let caps = device.capabilities()
-            let codes = caps.map(DDCDevice.inputCodes(fromCapabilities:))
-            // Legacy analog/DVI codes are often listed by monitors that don't have those ports: start them hidden.
-            self.executor.main {
-                MainActor.assumeIsolated {
-                    self.capabilityCodes[key] = .some(codes)
-                    codes?.forEach { self.addInput($0, to: key, hidden: $0 < 0x0F) }
-                }
-            }
+        if config.displays[key]?.productName != name { config.displays[key]?.productName = name }
+        if key == base, config.displays[key]?.port != device.port { config.displays[key]?.port = device.port }
+        if proto == .gigabyte { migrateToGigabyte(key, in: &config) }
+    }
+
+    private func probe(_ display: LiveDisplay) {
+        let key = display.key
+        probing[key] = display.device.port
+        runIO({ display.device.capabilities().map(DDCDevice.inputCodes(fromCapabilities:)) }) { state, codes in
+            guard state.probing[key] == display.device.port else { return }
+            state.probing[key] = nil
+            guard let current = state.currentDisplay(display.device), current.key == key,
+                  current.device.inputProtocol == .mccs, var saved = state.config.displays[key],
+                  saved.inputProtocol != .gigabyte else { return }
+            state.capabilityCodes[key] = .some(codes)
+            var seen = Set(saved.inputs.map(\.code))
+            let added = (codes ?? []).filter { seen.insert($0).inserted }
+            guard !added.isEmpty else { return }
+            // Analog/DVI codes often describe absent ports. Start those hidden.
+            saved.inputs += added.map { InputLabel(code: $0, name: InputNames.name($0), hidden: $0 < 0x0F) }
+            saved.inputs.sort { $0.code < $1.code }
+            state.config.displays[key] = saved
         }
     }
 
-    /// A display first configured with MCCS codes turned out to need Gigabyte's vendor command:
-    /// swap its input list and translate preset targets. Never downgrades automatically, since a
-    /// failed vendor probe may just be a busy bus.
-    private func migrateToGigabyte(_ key: String) {
-        // One assignment, so one save: a quit between the protocol flag and the presets would leave MCCS targets
-        // that a later launch, seeing the flag, would send as Gigabyte values.
-        var next = config
-        next.displays[key]?.inputProtocol = .gigabyte
-        if let old = next.displays[key]?.inputs {
-            next.displays[key]?.inputs = Self.gigabyteInputs(from: old)
-        }
+    /// Migrate inputs and targets together. A failed vendor probe must never undo a positive one.
+    private func migrateToGigabyte(_ key: String, in next: inout Config) {
+        guard var display = next.displays[key], display.inputProtocol != .gigabyte else { return }
+        display.inputProtocol = .gigabyte
+        display.inputs = Self.gigabyteInputs(from: display.inputs)
+        next.displays[key] = display
         for index in next.presets.indices {
             if let code = next.presets[index].targets[key] {
                 next.presets[index].targets[key] = InputNames.gigabyteValue(forMCCS: code)
             }
         }
-        config = next
         // A retry still pending was planned with the MCCS codes the preset had when it was applied.
         if let code = pendingRetry?.targets[key] {
             pendingRetry?.targets[key] = InputNames.gigabyteValue(forMCCS: code)
@@ -340,18 +344,12 @@ final class AppState: ObservableObject {
         firstLaunchInputs = [:]
         guard config.presets.isEmpty else { return }
         var preset = Preset(name: String(localized: "Back to Mac"))
-        for (key, status) in read {
-            if case .input(let code) = status { preset.targets[key] = code }
-        }
+        preset.targets = read.compactMapValues(\.input)
         preset.hotKey = HotKey(keyCode: UInt32(kVK_ANSI_M), carbonModifiers: UInt32(controlKey | optionKey | cmdKey), label: "⌃⌥⌘M")
         config.presets = [preset]
     }
 
     // MARK: Inputs
-
-    var configFileURL: URL { store.fileURL }
-
-    func displayConfig(_ key: String) -> DisplayConfig? { config.displays[key] }
 
     func displayName(_ key: String) -> String {
         config.displays[key]?.displayName ?? displays.first { $0.key == key }?.device.productName ?? key
@@ -383,92 +381,48 @@ final class AppState: ObservableObject {
         switchInput(code, on: key, action: actionSerial)
     }
 
-    /// The key the monitor of this model on `port` has now: a re-scan adds or drops the port in a twin's key.
-    private func currentKey(model base: String, port: String) -> String? {
-        displays.first { $0.device.baseKey == base && $0.device.port == port }?.key
-    }
-
     private func switchInput(_ code: UInt16, on key: String, action: Int) {
-        guard let device = displays.first(where: { $0.key == key })?.device else { return }
-        if let index = displays.firstIndex(where: { $0.key == key }) { displays[index].status = .input(code) }
-        let port = device.port, base = device.baseKey, flight = Self.flightKey(base, port)
-        let proto = device.inputProtocol
-        let serial = (switchSerial[flight] ?? 0) + 1
-        switchSerial[flight] = serial
-        switchesInFlight[flight, default: 0] += 1
-        // A newer switch of the same display owns its status and report; an older one only finishes.
-        let finish = { () -> Bool in
-            self.switchesInFlight[flight, default: 1] -= 1
-            return self.switchSerial[flight] == serial
+        guard let index = displays.firstIndex(where: { $0.key == key }) else { return }
+        let device = displays[index].device, flight = device.flightKey
+        displays[index].status = .input(code)
+        let serial = (switches[flight]?.latest ?? 0) + 1
+        switches[flight] = (serial, (switches[flight]?.pending ?? 0) + 1)
+        let finish = deliver { (state: AppState, result: (WriteResult, DDCReadResult?)) in
+            state.finishSwitch(device, code: code, serial: serial, action: action, sent: result.0, reply: result.1)
         }
-        executor.io {
+        executor.io { [weak self, after = executor.ioAfter] in
+            guard self != nil else { return }
             let sent = device.writeInput(code)
-            guard sent != .failed else {
-                self.executor.main {
-                    MainActor.assumeIsolated {
-                        // The last input the monitor reported, not the status from before this call: with two
-                        // quick switches that both fail, that would be the first, optimistic one. No read-back:
-                        // the failed write may have been an I2C timeout already.
-                        let current = finish()
-                        if current, let now = self.currentKey(model: base, port: port) {
-                            self.setStatus(self.confirmedStatus[now] ?? .failed, for: now)
-                        }
-                        guard current else { return }
-                        self.report(.sendFailed, code: code, model: base, port: port, action: action)
-                    }
-                }
-                return
-            }
-            // The port stopped answering mid-switch (often the monitor leaving this Mac): a read-back would only
-            // time out again and hold the shared DDC queue, so the switch stays unconfirmed.
-            if sent == .sentThenSilent {
-                self.executor.main {
-                    MainActor.assumeIsolated {
-                        guard finish() else { return }
-                        self.report(.unconfirmed, code: code, model: base, port: port, action: action)
-                    }
-                }
-                return
-            }
-            // Monitors silently ignore switches to codes they don't use (or inputs with no signal), so read back.
-            self.executor.ioAfter(1.5) {
-                var result = device.readInput()
-                self.executor.main {
-                    MainActor.assumeIsolated {
-                        let current = finish()
-                        // A newer scan found that the monitor takes Gigabyte's codes: a reply in the old codes
-                        // says nothing about the input it is on now, so the switch stays unconfirmed.
-                        if let now = self.currentKey(model: base, port: port),
-                           self.displays.first(where: { $0.key == now })?.device.inputProtocol != proto {
-                            result = .failed
-                        }
-                        if case .value(let actual, _) = result, let now = self.currentKey(model: base, port: port) {
-                            if current || self.switchesInFlight[flight, default: 0] == 0 {
-                                self.setStatus(.input(actual), for: now)
-                            } else {
-                                // What an older switch reached is the fallback for a newer one that fails.
-                                self.confirmedStatus[now] = .input(actual)
-                            }
-                        }
-                        guard current else { return }
-                        self.report(SwitchOutcome.evaluate(requested: code, sent: true, readBack: result), code: code, model: base, port: port,
-                                    action: action)
-                    }
-                }
+            // A timed-out repeat already blocked the bus. Don't wait for another timeout.
+            guard sent == .sent else { finish((sent, nil)); return }
+            after(1.5) { [weak self] in
+                guard self != nil else { return }
+                finish((sent, device.readInput()))
             }
         }
     }
 
-    /// Reports a switch of the monitor on `port`, under the key it has now: when its identical twin is unplugged
-    /// mid-switch, its key loses the port. Nothing is shown when that model is no longer on that port.
-    private func report(_ outcome: SwitchOutcome, code: UInt16, model base: String, port: String, action: Int) {
-        DDCDevice.log.notice("Switch \(port, privacy: .public) to \(code, privacy: .public): \(String(describing: outcome), privacy: .public)")
-        guard let key = displays.first(where: { $0.device.baseKey == base && $0.device.port == port })?.key else { return }
+    private func finishSwitch(_ device: any DisplayDevice, code: UInt16, serial: Int, action: Int,
+                              sent: WriteResult, reply: DDCReadResult?) {
+        let flight = device.flightKey
+        guard let active = switches[flight] else { return }
+        let current = active.latest == serial
+        switches[flight] = active.pending == 1 ? nil : (active.latest, active.pending - 1)
+        guard let display = currentDisplay(device) else { return }
+        let key = display.key
+        // A new vendor protocol invalidates replies in the old codes.
+        let valid = display.device.inputProtocol == device.inputProtocol ? reply : nil
+        if case .value(let actual, _) = valid {
+            record(.input(actual), for: display, completing: current)
+        } else if current, sent == .failed {
+            record(display.confirmed ?? .failed, for: display, completing: true)
+        }
+        guard current else { return }
+        let outcome = SwitchOutcome.evaluate(requested: code, sent: sent != .failed, readBack: valid)
+        DDCDevice.log.notice("Switch \(device.port, privacy: .public) to \(code, privacy: .public): \(String(describing: outcome), privacy: .public)")
         guard let message = outcome.message(display: displayName(key), requested: inputName(code, for: key),
                                             actual: { self.inputName($0, for: key) }) else { return }
-        // While a warning is on show, a late result of an older action doesn't replace it, and within one action
-        // (a preset) a milder result of another display doesn't hide a worse one. A newer action's result always
-        // shows.
+        // Newer actions win. Within one preset, keep the most severe warning.
         if let shown = shownWarning, lastAction == shown.message,
            action < shown.action || (action == shown.action && outcome.severity < shown.severity) { return }
         flash(message)
@@ -479,39 +433,28 @@ final class AppState: ObservableObject {
         pendingRetry = nil // a newer preset wins over an older one's retry
         actionSerial += 1
         let action = actionSerial
-        let entries = displays.map { DisplayKeys.Entry(key: $0.key, baseKey: $0.device.baseKey, port: $0.device.port) }
-        let (found, ambiguousTargets, missing) = DisplayKeys.resolveAll(preset.targets, in: entries)
+        let (found, ambiguousTargets, missing) = DisplayKeys.resolveAll(preset.targets, in: displays.map(\.entry))
         for (key, code) in found.sorted(by: { $0.key < $1.key }) { switchInput(code, on: key, action: action) }
         let ambiguous = ambiguousTargets.map(displayName)
         DDCDevice.log.notice("Applying preset \(preset.name): \(preset.targets.count, privacy: .public) targets, \(ambiguous.count, privacy: .public) ambiguous, \(missing.count, privacy: .public) missing")
         let summary = flashSummary(preset.name, ambiguous: ambiguous, missing: missing.keys)
-        // The summary is this action's result: an older action's late warning doesn't replace it, this action's
-        // own display results do.
+        // Only this action or a newer one can replace the summary.
         shownWarning = (summary, Int.min, action)
-        // After the summary, so a retried display's own result (sent, ignored, failed) replaces it.
         if !missing.isEmpty {
-            // By model and port: after a re-scan another twin can carry the key a switched display had, and
-            // another model can sit on its port.
-            let switched = Set(displays.filter { found[$0.key] != nil }.map { Self.flightKey($0.device.baseKey, $0.device.port) })
+            let switched = Set(displays.filter { found[$0.key] != nil }.map { $0.device.flightKey })
             pendingRetry = (missing, switched, preset.name, ambiguous, summary, action)
             refresh()
         }
     }
 
-    /// After a re-scan (the one `apply` starts, or any newer refresh): switches the missing targets that now resolve
-    /// to exactly one display (model and port) that wasn't switched already, through `switchInput`, so send failures and ignored
-    /// switches are reported like any other.
+    /// After re-scanning, retry only targets that resolve to a previously unswitched model and port.
     private func runPendingRetry() {
         guard let (missing, switched, name, ambiguous, summary, action) = pendingRetry else { return }
         pendingRetry = nil
-        let entries = displays.map { DisplayKeys.Entry(key: $0.key, baseKey: $0.device.baseKey, port: $0.device.port) }
-        let resolved = DisplayKeys.resolveAll(missing, in: entries)
-        let found = resolved.found.filter { key, _ in
-            guard let entry = entries.first(where: { $0.key == key }) else { return false }
-            return !switched.contains(Self.flightKey(entry.baseKey, entry.port))
-        }
-        // Before the switches, so a retried display's own result (sent, ignored, failed) replaces it. Twins found
-        // by the retry replace "not found" with the request to assign the preset again.
+        let resolved = DisplayKeys.resolveAll(missing, in: displays.map(\.entry))
+        let alreadySwitched = Set(displays.filter { switched.contains($0.device.flightKey) }.map(\.key))
+        let found = resolved.found.filter { !alreadySwitched.contains($0.key) }
+        // The retry may replace its own summary, but never a switch warning.
         if !found.isEmpty || !resolved.ambiguous.isEmpty, lastAction == nil || lastAction == summary {
             let message = flashSummary(name, ambiguous: ambiguous + resolved.ambiguous.map(displayName),
                                        missing: resolved.missing.keys)
@@ -539,41 +482,18 @@ final class AppState: ObservableObject {
     /// `completion` gets the key the monitor has when the reply lands: a twin coming or going changes it.
     func readCurrentInput(of key: String, completion: @escaping (DisplayStatus, _ key: String) -> Void) {
         guard let device = displays.first(where: { $0.key == key })?.device else { completion(.failed, key); return }
-        let port = device.port, base = device.baseKey, proto = device.inputProtocol
-        executor.io {
-            let status = DisplayStatus(device.readInput())
-            self.executor.main {
-                MainActor.assumeIsolated {
-                    // By model and port: a re-scan can add or drop the port in a twin's key (the reply is still
-                    // this monitor's), or give the key to an identical monitor on another port (it isn't).
-                    guard let now = self.currentKey(model: base, port: port) else { completion(.failed, key); return }
-                    // A re-scan found that the monitor takes Gigabyte's codes: an MCCS reply would be saved as one.
-                    guard self.displays.first(where: { $0.key == now })?.device.inputProtocol == proto else {
-                        completion(.failed, now); return
-                    }
-                    // A switch in flight owns the panel: this reply only becomes its fallback, as in `readInputs`.
-                    if self.switchesInFlight[Self.flightKey(base, port), default: 0] > 0 {
-                        if case .input = status { self.confirmedStatus[now] = status }
-                    } else {
-                        self.setStatus(status, for: now)
-                    }
-                    completion(status, now)
-                }
-            }
+        runIO({ DisplayStatus(device.readInput()) }) { state, status in
+            guard let now = state.currentDisplay(device) else { completion(.failed, key); return }
+            guard now.device.inputProtocol == device.inputProtocol else { completion(.failed, now.key); return }
+            state.record(status, for: now)
+            completion(status, now.key)
         }
     }
 
     private func flash(_ message: String) {
         lastAction = message
-        // By serial, not text: the same message flashed again gets its own six seconds.
-        flashSerial += 1
-        let serial = flashSerial
-        DispatchQueue.main.asyncAfter(deadline: .now() + flashDuration) { [weak self] in
-            if self?.flashSerial == serial { self?.lastAction = nil }
-        }
+        clearMessage = delayed(replacing: clearMessage, after: flashDuration) { $0.lastAction = nil }
     }
-
-    // MARK: Legacy login item
 
     func dismissLegacyLoginNotice() {
         LegacyNotice.dismiss(defaults: defaults)
@@ -583,28 +503,22 @@ final class AppState: ObservableObject {
     // MARK: Hotkeys
 
     private func registerHotKeys() {
-        guard !hotKeysPaused else {
-            _ = hotKeys.register([])
-            hotKeyProblems = [:]
-            return
-        }
         var problems: [UUID: HotKeyProblem] = [:]
         var seen: Set<HotKey.Combo> = []
         var bindings: [(HotKey, () -> Void)] = []
         var owners: [UUID] = []
-        for preset in config.presets {
+        for preset in hotKeysPaused ? [] : config.presets {
             guard let hotKey = preset.hotKey else { continue }
             guard seen.insert(hotKey.combo).inserted else { problems[preset.id] = .duplicate; continue }
             let id = preset.id
-            bindings.append((hotKey, {
+            bindings.append((hotKey, { [weak self] in
                 Task { @MainActor in
-                    let state = AppState.shared
-                    if let current = state.config.presets.first(where: { $0.id == id }) { state.apply(current) }
+                    if let current = self?.config.presets.first(where: { $0.id == id }) { self?.apply(current) }
                 }
             }))
             owners.append(id)
         }
-        for index in hotKeys.register(bindings) where index < owners.count {
+        for index in hotKeys.register(bindings) where owners.indices.contains(index) {
             problems[owners[index]] = .unavailable
         }
         hotKeyProblems = problems

@@ -115,10 +115,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$bin_dir/$NAME" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
-cp Resources/AppIcon.icns "$APP/Contents/Resources/"
-cp -R Resources/*.lproj "$APP/Contents/Resources/"
-cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
-for bundle in "$bin_dir"/*.bundle(N); do cp -R "$bundle" "$APP/Contents/Resources/"; done
+cp -R Resources/AppIcon.icns Resources/*.lproj LICENSE THIRD_PARTY_NOTICES.md "$bin_dir"/*.bundle(N) "$APP/Contents/Resources/"
 plist="$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $build_number" "$plist"
 scripts/check-bundle-version.sh "$APP" "$build_number" > /dev/null

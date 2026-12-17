@@ -79,46 +79,48 @@ enum DiagnoseCommand {
         }
     }
 
-    /// Registers and unregisters ⌃⌥⌘F13, a shortcut nothing else should use, to show global hotkeys work.
+    private static let shortcut = HotKey(keyCode: UInt32(kVK_F13), carbonModifiers: UInt32(controlKey | optionKey | cmdKey),
+                                         label: "⌃⌥⌘F13")
+
     static func hotKeyCheck() -> String {
+        let prefix = "HotKey register \(shortcut.label): "
+        guard let target = GetApplicationEventTarget() else { return prefix + "no target" }
         var ref: EventHotKeyRef?
-        let id = EventHotKeyID(signature: OSType(0x4453_5754), id: 999)
-        let status = RegisterEventHotKey(UInt32(kVK_F13), UInt32(controlKey | optionKey | cmdKey), id,
-                                         GetApplicationEventTarget(), 0, &ref)
-        if let ref { UnregisterEventHotKey(ref) }
-        return "HotKey register ⌃⌥⌘F13: \(status == noErr ? "ok" : "status \(status)")"
+        let id = EventHotKeyID(signature: HotKeyCenter.signature, id: 0)
+        let status = RegisterEventHotKey(shortcut.keyCode, shortcut.carbonModifiers, id, target, 0, &ref)
+        guard status == noErr, let ref else { return prefix + "status \(status)" }
+        let removed = UnregisterEventHotKey(ref)
+        return prefix + (removed == noErr ? "ok" : "unregister status \(removed)")
     }
 
-    /// Registers ⌃⌥⌘F13 through `HotKeyCenter` and sends it a synthetic hot-key-pressed event, so the production
-    /// Carbon handler runs and must call the binding. Only for `--diagnose`: in the app it would replace the
-    /// presets' shortcuts. No key is pressed, so no Accessibility permission is involved.
+    /// Exercise the Carbon handler using an isolated registration and a synthetic event.
     static func hotKeyCallbackCheck() -> String {
-        let center = HotKeyCenter.shared // the Carbon handler dispatches to the shared center
+        let center = HotKeyCenter()
         var fired = false
-        let combo = HotKey(keyCode: UInt32(kVK_F13), carbonModifiers: UInt32(controlKey | optionKey | cmdKey), label: "⌃⌥⌘F13")
-        let refused = center.register([(combo, { fired = true })])
+        center.register([(shortcut, { fired = true })])
+        guard let registered = center.registeredID, let target = GetApplicationEventTarget() else {
+            return "HotKey callback ⌃⌥⌘F13: not registered"
+        }
         defer { center.register([]) }
-        guard refused.isEmpty else { return "HotKey callback ⌃⌥⌘F13: not registered" }
         var event: EventRef?
         guard CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), 0,
                           EventAttributes(kEventAttributeNone), &event) == noErr, let event else {
             return "HotKey callback ⌃⌥⌘F13: no event"
         }
         defer { ReleaseEvent(event) }
-        var id = EventHotKeyID(signature: HotKeyCenter.signature, id: 1) // the first binding's id
-        SetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                          MemoryLayout<EventHotKeyID>.size, &id)
-        let status = SendEventToEventTarget(event, GetApplicationEventTarget())
+        var id = EventHotKeyID(signature: HotKeyCenter.signature, id: registered)
+        guard SetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                          MemoryLayout<EventHotKeyID>.size, &id) == noErr else { return "HotKey callback ⌃⌥⌘F13: invalid event" }
+        let status = SendEventToEventTarget(event, target)
         let deadline = Date().addingTimeInterval(1)
         while !fired, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         return "HotKey callback ⌃⌥⌘F13: \(fired ? "fired" : "not fired (status \(status))")"
     }
 
     private static func hardwareModel() -> String {
-        var size = 0
-        sysctlbyname("hw.model", nil, &size, nil, 0)
-        var model = [CChar](repeating: 0, count: max(size, 1))
-        sysctlbyname("hw.model", &model, &size, nil, 0)
+        var size = 256
+        var model = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.model", &model, &size, nil, 0) == 0, model.contains(0) else { return "?" }
         return String(cString: model)
     }
 }

@@ -54,7 +54,7 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     private static var detectedProtocols: [String: InputProtocol] = [:]
 
     /// All I2C traffic goes through one serial queue; monitors dislike interleaved transactions.
-    static let queue = DispatchQueue(label: "ddc.io", qos: .userInitiated)
+    static let queue = DispatchQueue(label: "ddc.io", qos: .userInitiated, autoreleaseFrequency: .workItem)
 
     private static let chip: UInt32 = 0x37
     private static let dataAddress: UInt32 = 0x51
@@ -72,19 +72,27 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
 
     // MARK: Enumeration
 
-    /// Blocking; call on `queue`.
-    static func enumerate() -> [DDCDevice] {
-        let attributes = framebufferAttributes()
-        var devices: [DDCDevice] = []
+    private static func forEachService(_ name: String, _ visit: (io_service_t) -> Void) {
         var iterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iterator) == KERN_SUCCESS else { return [] }
+        guard let matching = IOServiceMatching(name),
+              IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS,
+              iterator != 0 else { return }
         defer { IOObjectRelease(iterator) }
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
-            let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
-            guard location == "External",
-                  let port = dispextName(inPathOf: entry),
-                  let av = IOAVServiceCreateWithService(kCFAllocatorDefault, entry)?.takeRetainedValue() else { continue }
+            visit(entry)
+        }
+    }
+
+    /// Blocking. Called on the serial DDC queue, or by the standalone diagnostics command.
+    static func enumerate() -> [DDCDevice] {
+        let attributes = framebufferAttributes()
+        var devices: [DDCDevice] = []
+        forEachService("DCPAVServiceProxy") { entry in
+            let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString, nil, 0)?.takeRetainedValue() as? String
+            guard location == "External", let port = dispextName(inPathOf: entry),
+                  !devices.contains(where: { $0.port == port }),
+                  let av = IOAVServiceCreateWithService(kCFAllocatorDefault, entry)?.takeRetainedValue() else { return }
             let product = attributes[port]
             let name = product?["ProductName"] as? String ?? String(localized: "Display (\(port))")
             let vendor = product?["ManufacturerID"] as? String ?? ""
@@ -100,35 +108,33 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
             device.detectProtocol()
             devices.append(device)
         }
+        let connected = Set(devices.map(\.baseKey))
+        detectedProtocols = detectedProtocols.filter { connected.contains($0.key) }
         return devices.sorted { $0.port < $1.port }
     }
 
     /// Maps "dispextN" -> ProductAttributes of the framebuffer driving that port.
     private static func framebufferAttributes() -> [String: [String: Any]] {
         var result: [String: [String: Any]] = [:]
-        var iterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferShim"), &iterator) == KERN_SUCCESS else { return [:] }
-        defer { IOObjectRelease(iterator) }
-        while case let entry = IOIteratorNext(iterator), entry != 0 {
-            defer { IOObjectRelease(entry) }
-            guard let attrs = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
-                  let product = attrs["ProductAttributes"] as? [String: Any] else { continue }
+        forEachService("IOMobileFramebufferShim") { entry in
             var parent: io_registry_entry_t = 0
-            guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else { continue }
+            guard let attrs = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString, nil, 0)?.takeRetainedValue() as? [String: Any],
+                  let product = attrs["ProductAttributes"] as? [String: Any],
+                  IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 else { return }
             defer { IOObjectRelease(parent) }
-            var name = [CChar](repeating: 0, count: 128)
-            IORegistryEntryGetName(parent, &name)
+            var name = [CChar](repeating: 0, count: MemoryLayout<io_name_t>.size)
+            guard IORegistryEntryGetName(parent, &name) == KERN_SUCCESS, name.contains(0) else { return }
             result[String(cString: name)] = product
         }
         return result
     }
 
+    private static let portPattern = #/dispext[0-9]+(?=:)/#
+
     private static func dispextName(inPathOf entry: io_registry_entry_t) -> String? {
-        var path = [CChar](repeating: 0, count: 1024)
-        guard IORegistryEntryGetPath(entry, kIOServicePlane, &path) == KERN_SUCCESS else { return nil }
-        let string = String(cString: path)
-        guard let range = string.range(of: #"dispext\d+(?=:)"#, options: .regularExpression) else { return nil }
-        return String(string[range])
+        var path = [CChar](repeating: 0, count: MemoryLayout<io_string_t>.size)
+        guard IORegistryEntryGetPath(entry, kIOServicePlane, &path) == KERN_SUCCESS, path.contains(0) else { return nil }
+        return String(cString: path).firstMatch(of: portPattern).map { String($0.output) }
     }
 
     private func detectProtocol() {
@@ -168,58 +174,56 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         }
     }
 
-    private func sendTwice(_ payload: [UInt8]) -> WriteResult {
-        Self.sendTwice(send: { sendTimed(payload) }, pause: { usleep($0) })
+    /// Serialize whole transactions, including timeout suppression, even for direct callers.
+    private let transaction = NSLock()
+    private var silent = false
+    typealias Transport = (send: ([UInt8]) -> SendResult, receive: (Int) -> ReceiveResult)
+    private var transport: Transport?
+    var testTransport: Transport? {
+        get { transaction.withLock { transport } }
+        set { transaction.withLock { transport = newValue } }
     }
 
-    /// Tests replace the I2C calls with these (a send of a payload, a read of a byte count).
-    var testTransport: (send: ([UInt8]) -> SendResult, receive: (Int) -> ReceiveResult)?
+    private func transfer(_ operation: String, _ perform: () -> IOReturn) -> SendResult {
+        let start = DispatchTime.now()
+        let status = perform()
+        guard status != kIOReturnSuccess else { return .sent }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+        Self.log.error("I2C \(operation, privacy: .public) failed on \(self.port, privacy: .public) after \(elapsed, format: .fixed(precision: 2), privacy: .public)s: 0x\(String(UInt32(bitPattern: status), radix: 16), privacy: .public)")
+        return elapsed >= Self.timeoutThreshold ? .timedOut : .failed
+    }
 
-    /// The port timed out since this scan found it (or since the last switch): reads skip it, since each costs
-    /// seconds on the shared queue. A switch tries again; a new scan makes a new device.
-    private var silent = false
-
-    private func sendTimed(_ payload: [UInt8]) -> SendResult {
-        let result = send(payload)
+    private func send(_ payload: [UInt8]) -> SendResult {
+        guard payload.count <= 0x7F else { return .failed }
+        let result = transport?.send(payload) ?? transfer("write") {
+            var packet = [0x80 | UInt8(payload.count)] + payload
+            packet.append(Self.checksum(0x6E ^ UInt8(Self.dataAddress), packet))
+            return IOAVServiceWriteI2C(service, Self.chip, Self.dataAddress, &packet, UInt32(packet.count))
+        }
         if result == .timedOut { silent = true }
         return result
     }
 
-    private func send(_ payload: [UInt8]) -> SendResult {
-        if let testTransport { return testTransport.send(payload) }
-        var packet = [UInt8(0x80 | payload.count)] + payload
-        packet.append(Self.checksum(0x6E ^ UInt8(Self.dataAddress), packet))
-        let start = Date()
-        let result = IOAVServiceWriteI2C(service, Self.chip, Self.dataAddress, &packet, UInt32(packet.count))
-        guard result != kIOReturnSuccess else { return .sent }
-        let elapsed = Date().timeIntervalSince(start)
-        Self.log.error("I2C write failed on \(self.port, privacy: .public) after \(elapsed, format: .fixed(precision: 2), privacy: .public)s: 0x\(String(UInt32(bitPattern: result), radix: 16), privacy: .public)")
-        return elapsed >= Self.timeoutThreshold ? .timedOut : .failed
-    }
-
-    /// A read that fails only after `timeoutThreshold` timed out like a write does: the monitor stopped answering.
     private func receive(_ count: Int) -> ReceiveResult {
-        let result = receiveI2C(count)
-        if case .timedOut = result { silent = true }
-        return result
-    }
-
-    private func receiveI2C(_ count: Int) -> ReceiveResult {
-        if let testTransport { return testTransport.receive(count) }
-        var reply = [UInt8](repeating: 0, count: count)
-        let start = Date()
-        guard IOAVServiceReadI2C(service, Self.chip, Self.dataAddress, &reply, UInt32(count)) == kIOReturnSuccess else {
-            let elapsed = Date().timeIntervalSince(start)
-            Self.log.error("I2C read failed on \(self.port, privacy: .public) after \(elapsed, format: .fixed(precision: 2), privacy: .public)s")
-            return elapsed >= Self.timeoutThreshold ? .timedOut : .failed
+        if let result = transport?.receive(count) {
+            if case .timedOut = result { silent = true }
+            return result
         }
-        return .reply(reply)
+        var reply = [UInt8](repeating: 0, count: count)
+        let result = transfer("read") { IOAVServiceReadI2C(service, Self.chip, Self.dataAddress, &reply, UInt32(count)) }
+        switch result {
+        case .sent: return .reply(reply)
+        case .timedOut: silent = true; return .timedOut
+        case .failed: return .failed
+        }
     }
 
     /// Blocking; call on `DDCDevice.queue`.
-    func read(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4) -> DDCReadResult {
+    private func read(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4) -> DDCReadResult {
+        transaction.lock()
+        defer { transaction.unlock() }
         guard !silent else { return .failed }
-        let (result, sawNull) = Self.readVCP(code, subCode: subCode, attempts: attempts, send: sendTimed,
+        let (result, sawNull) = Self.readVCP(code, subCode: subCode, attempts: attempts, send: send,
                                              receive: receive, pause: { usleep($0) })
         if case .value = result { return result }
         Self.log.notice("VCP 0x\(String(code, radix: 16), privacy: .public) read on \(self.port, privacy: .public): \(sawNull ? "refused (null message)" : "no valid reply", privacy: .public)")
@@ -231,8 +235,9 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     static func readVCP(_ code: UInt8, subCode: UInt8?, attempts: Int, send: ([UInt8]) -> SendResult,
                         receive: (Int) -> ReceiveResult, pause: (UInt32) -> Void) -> (DDCReadResult, sawNull: Bool) {
         var sawNull = false
-        for _ in 0..<attempts {
-            switch send([0x01, code] + (subCode.map { [$0] } ?? [])) {
+        let request = [0x01, code] + (subCode.map { [$0] } ?? [])
+        for _ in 0..<max(0, attempts) {
+            switch send(request) {
             case .sent: break
             case .failed: pause(30_000); continue
             // A null message seen before still says the monitor refuses: keep that over "no reply".
@@ -245,22 +250,15 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
             case .failed: pause(30_000); continue
             case .timedOut: return (sawNull ? .refused : .failed, sawNull)
             }
-            if r[1] == 0x80 && r[2] == checksum(0x50, r[0..<2]) { sawNull = true; pause(40_000); continue }
-            if r[1] == 0x88, r[2] == 0x02, r[3] == 0x00, r[4] == code, subCode == nil || r[5] == subCode,
-               checksum(0x50, r[0..<10]) == r[10] {
+            if r.count >= 3, r[0] == 0x6E, r[1] == 0x80, r[2] == checksum(0x50, r[0..<2]) {
+                sawNull = true
+            } else if r.count >= 11, r[0] == 0x6E, r[1] == 0x88, r[2] == 0x02, r[3] == 0x00,
+                      r[4] == code, subCode == nil || r[5] == subCode, checksum(0x50, r[0..<10]) == r[10] {
                 return (.value(current: UInt16(r[8]) << 8 | UInt16(r[9]), max: UInt16(r[6]) << 8 | UInt16(r[7])), sawNull)
             }
             pause(40_000)
         }
         return (sawNull ? .refused : .failed, sawNull)
-    }
-
-    /// Blocking; call on `DDCDevice.queue`. Writes are sent twice since a dropped packet is silent
-    /// and VCP sets are idempotent.
-    @discardableResult
-    func write(_ code: UInt8, value: UInt16) -> WriteResult {
-        let payload: [UInt8] = [0x03, code, UInt8(value >> 8), UInt8(value & 0xFF)]
-        return sendTwice(payload)
     }
 
     /// Current input code in this display's protocol (blocking).
@@ -278,20 +276,22 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     /// Switches input using this display's protocol (blocking).
     @discardableResult
     func writeInput(_ code: UInt16) -> WriteResult {
+        transaction.lock()
+        defer { transaction.unlock() }
         silent = false
-        switch inputProtocol {
-        case .mccs:
-            return write(VCP.inputSource, value: code)
-        case .gigabyte:
-            let payload: [UInt8] = [0x03, VCP.gigabyteVendor, VCP.gigabyteSource, 0x00, UInt8(code & 0xFF)]
-            return sendTwice(payload)
-        }
+        let low = UInt8(truncatingIfNeeded: code)
+        let payload: [UInt8] = inputProtocol == .mccs
+            ? [0x03, VCP.inputSource, UInt8(code >> 8), low]
+            : [0x03, VCP.gigabyteVendor, VCP.gigabyteSource, 0x00, low]
+        return Self.sendTwice(send: { send(payload) }, pause: { usleep($0) })
     }
 
     /// Reads the MCCS capabilities string (blocking).
     func capabilities() -> String? {
+        transaction.lock()
+        defer { transaction.unlock() }
         guard !silent else { return nil }
-        return Self.readCapabilities(send: sendTimed, receive: receive, pause: { usleep($0) })
+        return Self.readCapabilities(send: send, receive: receive, pause: { usleep($0) })
     }
 
     /// The capabilities read loop, apart from the I2C calls so tests can drive it. A timeout ends it at once (each
@@ -314,8 +314,9 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
             case .failed: failures += 1; continue
             case .timedOut: break reading
             }
+            guard r.count >= 6, r[0] == 0x6E else { failures += 1; continue }
             let length = Int(r[1] & 0x7F)
-            guard r[2] == 0xE3, length >= 3, length <= 35,
+            guard r[2] == 0xE3, length >= 3, length <= 35, r.count > 2 + length,
                   checksum(0x50, r[0..<(2 + length)]) == r[2 + length],
                   Int(r[3]) << 8 | Int(r[4]) == offset else { failures += 1; pause(50_000); continue }
             if length == 3 { break }
@@ -355,7 +356,7 @@ enum InputNames {
     static func defaults(for proto: InputProtocol) -> [InputLabel] {
         switch proto {
         case .mccs: return common.map { InputLabel(code: $0, name: name($0)) }
-        case .gigabyte: return gigabyte.keys.sorted().map { InputLabel(code: $0, name: gigabyte[$0]!) }
+        case .gigabyte: return gigabyte.sorted { $0.key < $1.key }.map { InputLabel(code: $0.key, name: $0.value) }
         }
     }
 
