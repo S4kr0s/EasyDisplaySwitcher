@@ -25,7 +25,9 @@ enum DiagnoseCommand {
                      "Bundle ID: \(Bundle.main.bundleIdentifier ?? "none")",
                      "macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
                      "Model: \(hardwareModel())", "Language: \(Bundle.main.preferredLocalizations.first ?? "?")"]
-        let scan = LiveDisplaySource().scan()
+        // Read-only (load() would move an invalid file aside): a display set to LG's method is probed with it.
+        let saved = (try? Data(contentsOf: ConfigStore().fileURL)).flatMap { try? JSONDecoder().decode(Config.self, from: $0) }
+        let scan = LiveDisplaySource().scan(chosen: saved?.chosenProtocols ?? [:])
         let entries = DisplayKeys.assign(scan.devices.map { ($0.baseKey, $0.port) })
         lines.append("Inventory: ddc=\(scan.inventory.ddcCount) external=\(scan.inventory.externalCount) builtIn=\(scan.inventory.hasBuiltIn)")
         if let msg = scan.inventory.message { lines.append("Message: \(msg)") }

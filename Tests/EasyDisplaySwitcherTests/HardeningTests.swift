@@ -251,7 +251,7 @@ import Testing
     @Test func concurrentReadsRespectPortTimeout() {
         let device = DDCDevice(key: "A", productName: "Desk", port: "dispext0", vendor: "DEL", service: NSObject())
         var sends = 0
-        device.testTransport = ({ _ in sends += 1; return .timedOut }, { _ in .failed })
+        device.testTransport = ({ _, _ in sends += 1; return .timedOut }, { _, _ in .failed })
         DispatchQueue.concurrentPerform(iterations: 500) { i in
             if i.isMultiple(of: 2) { _ = device.readInput() } else { _ = device.capabilities() }
         }

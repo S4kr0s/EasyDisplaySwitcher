@@ -24,7 +24,11 @@ struct Preset: Codable, Identifiable, Hashable {
     var id = UUID(); var name: String; var targets: [String: UInt16] = [:]; var hotKey: HotKey?
 }
 
-struct Config: Codable, Equatable { var displays: [String: DisplayConfig] = [:]; var presets: [Preset] = [] }
+struct Config: Codable, Equatable {
+    var displays: [String: DisplayConfig] = [:]; var presets: [Preset] = []
+    /// The switching method set for each display key, for the scan. Gigabyte's is detected, never a pick.
+    var chosenProtocols: [String: InputProtocol] { displays.compactMapValues { $0.inputProtocol == .gigabyte ? nil : $0.inputProtocol ?? .mccs } }
+}
 
 struct ConfigStore {
     let directoryURL: URL

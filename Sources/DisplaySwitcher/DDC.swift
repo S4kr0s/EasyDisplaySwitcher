@@ -7,8 +7,20 @@ import os
 @_silgen_name("IOAVServiceReadI2C") private func IOAVServiceReadI2C(_ service: CFTypeRef, _ chipAddress: UInt32, _ offset: UInt32, _ buffer: UnsafeMutableRawPointer, _ size: UInt32) -> IOReturn
 @_silgen_name("IOAVServiceWriteI2C") private func IOAVServiceWriteI2C(_ service: CFTypeRef, _ chipAddress: UInt32, _ dataAddress: UInt32, _ buffer: UnsafeMutableRawPointer, _ size: UInt32) -> IOReturn
 
-enum VCP { static let inputSource: UInt8 = 0x60, gigabyteVendor: UInt8 = 0xE0, gigabyteSource: UInt8 = 0x2D }
-enum InputProtocol: String, Codable { case mccs, gigabyte }
+enum VCP { static let inputSource: UInt8 = 0x60, gigabyteVendor: UInt8 = 0xE0, gigabyteSource: UInt8 = 0x2D, lgInput: UInt8 = 0xF4 }
+
+/// Gigabyte monitors switch only on VCP 0xE0 sub 0x2D (detected). Many newer LG monitors switch only on VCP 0xF4 sent
+/// from source address 0x50 (m1ddc's `input-alt`) and can't report their input, so that method is picked in Settings.
+enum InputProtocol: String, Codable {
+    case mccs, gigabyte, lg
+    /// False when a read that brings no input is normal: the menu and the switch report don't warn about it.
+    var reportsInput: Bool { self != .lg }
+    /// The user's pick for the port key, else for the model key, else `detected`. A detected Gigabyte protocol stays.
+    static func resolved(detected: InputProtocol, baseKey: String, port: String, chosen: [String: InputProtocol]) -> InputProtocol {
+        guard detected != .gigabyte, let pick = chosen[DisplayKeys.qualified(baseKey, port: port)] ?? chosen[baseKey], pick != .gigabyte else { return detected }
+        return pick
+    }
+}
 enum DDCReadResult { case value(current: UInt16, max: UInt16), refused, failed }
 
 final class DDCDevice: DisplayDevice, @unchecked Sendable {
@@ -20,10 +32,14 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     static let queue = DispatchQueue(label: "ddc.io", qos: .userInitiated, autoreleaseFrequency: .workItem)
     static let timeoutThreshold: TimeInterval = 0.5
     static var log: Logger { Diagnostics.logger }
-    private static let chip: UInt32 = 0x37, dataAddress: UInt32 = 0x51, portPattern = #/dispext[0-9]+(?=:)/#
+    static let dataAddress: UInt32 = 0x51, lgDataAddress: UInt32 = 0x50
+    private static let chip: UInt32 = 0x37, portPattern = #/dispext[0-9]+(?=:)/#
     private static var detectedProtocols: [String: InputProtocol] = [:]
+    /// Models whose LG input read got no valid reply: not asked again until the next launch (each costs ~200 ms).
+    private static var unansweredLGReads: Set<String> = []
 
-    typealias Transport = (send: ([UInt8]) -> SendResult, receive: (Int) -> ReceiveResult)
+    /// Tests replace the I2C calls: a send of a payload and a read of a byte count, each with its data address.
+    typealias Transport = (send: ([UInt8], UInt32) -> SendResult, receive: (Int, UInt32) -> ReceiveResult)
     enum SendResult { case sent, failed, timedOut }
     enum ReceiveResult { case reply([UInt8]), failed, timedOut }
     var testTransport: Transport? { get { transaction.withLock { transport } } set { transaction.withLock { transport = newValue } } }
@@ -44,7 +60,8 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         while case let entry = IOIteratorNext(it), entry != 0 { defer { IOObjectRelease(entry) }; visit(entry) }
     }
 
-    static func enumerate() -> [DDCDevice] {
+    /// `chosen`: switching methods the user picked, by display key (see `Config.chosenProtocols`).
+    static func enumerate(chosen: [String: InputProtocol] = [:]) -> [DDCDevice] {
         var attributes: [String: [String: Any]] = [:], devices: [DDCDevice] = []
         forEachService("IOMobileFramebufferShim") { entry in
             var parent: io_registry_entry_t = 0
@@ -70,7 +87,7 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
                 return Self.baseKey(vendor: vendor, model: model, serial: serial)
             } ?? "port-\(port)"
             let device = DDCDevice(key: key, productName: name, port: port, vendor: vendor, service: av)
-            device.detectProtocol(); devices.append(device)
+            device.detectProtocol(); device.apply(chosen: chosen); devices.append(device)
         }
         if detectedProtocols.count > 64 {
             let connected = Set(devices.map(\.baseKey)); detectedProtocols = detectedProtocols.filter { connected.contains($0.key) }
@@ -82,6 +99,10 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         if let known = Self.detectedProtocols[baseKey] { inputProtocol = known; return }
         guard vendor == "GBT" else { inputProtocol = .mccs; return }
         if case .value = read(VCP.gigabyteVendor, subCode: VCP.gigabyteSource) { inputProtocol = .gigabyte; Self.detectedProtocols[baseKey] = .gigabyte }
+    }
+
+    func apply(chosen: [String: InputProtocol]) {
+        inputProtocol = InputProtocol.resolved(detected: inputProtocol, baseKey: baseKey, port: port, chosen: chosen)
     }
 
     private static func checksum(_ initial: UInt8, _ bytes: some Sequence<UInt8>) -> UInt8 { bytes.reduce(initial, ^) }
@@ -99,30 +120,42 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
         return elapsed >= Self.timeoutThreshold ? .timedOut : .failed
     }
 
-    private func send(_ payload: [UInt8]) -> SendResult {
+    /// The bytes on the wire: length, payload, then a checksum over the destination (0x6E), the source and the rest.
+    static func packet(_ payload: [UInt8], address: UInt32) -> [UInt8] {
+        let packet = [0x80 | UInt8(payload.count)] + payload; return packet + [checksum(0x6E ^ UInt8(address), packet)]
+    }
+
+    private func send(_ payload: [UInt8], address: UInt32 = DDCDevice.dataAddress) -> SendResult {
         guard payload.count <= 0x7F else { return .failed }
-        let result = transport?.send(payload) ?? transfer("write") {
-            var packet = [0x80 | UInt8(payload.count)] + payload; packet.append(Self.checksum(0x6E ^ UInt8(Self.dataAddress), packet))
-            return IOAVServiceWriteI2C(service, Self.chip, Self.dataAddress, &packet, UInt32(packet.count))
+        let result = transport?.send(payload, address) ?? transfer("write") {
+            var packet = Self.packet(payload, address: address)
+            return IOAVServiceWriteI2C(service, Self.chip, address, &packet, UInt32(packet.count))
         }
         if result == .timedOut { silent = true }; return result
     }
 
-    private func receive(_ count: Int) -> ReceiveResult {
-        if let r = transport?.receive(count) { if case .timedOut = r { silent = true }; return r }
+    private func receive(_ count: Int, address: UInt32 = DDCDevice.dataAddress) -> ReceiveResult {
+        if let r = transport?.receive(count, address) { if case .timedOut = r { silent = true }; return r }
         var reply = [UInt8](repeating: 0, count: count)
-        switch transfer("read", { IOAVServiceReadI2C(service, Self.chip, Self.dataAddress, &reply, UInt32(count)) }) {
+        switch transfer("read", { IOAVServiceReadI2C(service, Self.chip, address, &reply, UInt32(count)) }) {
         case .sent: return .reply(reply); case .timedOut: silent = true; return .timedOut; case .failed: return .failed
         }
     }
 
-    private func read(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4) -> DDCReadResult {
+    private func read(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4, address: UInt32 = DDCDevice.dataAddress) -> DDCReadResult {
+        readReportingSilence(code, subCode: subCode, attempts: attempts, address: address).result
+    }
+
+    /// `silent`: the port timed out, so a failure says nothing about whether the monitor answers this command.
+    private func readReportingSilence(_ code: UInt8, subCode: UInt8? = nil, attempts: Int = 4,
+                                      address: UInt32 = DDCDevice.dataAddress) -> (result: DDCReadResult, silent: Bool) {
         transaction.withLock {
-            guard !silent else { return .failed }
-            let (result, sawNull) = Self.readVCP(code, subCode: subCode, attempts: attempts, send: send, receive: receive, pause: { usleep($0) })
-            if case .value = result { return result }
+            guard !silent else { return (.failed, true) }
+            let (result, sawNull) = Self.readVCP(code, subCode: subCode, attempts: attempts, send: { send($0, address: address) },
+                                                 receive: { receive($0, address: address) }, pause: { usleep($0) })
+            if case .value = result { return (result, false) }
             Self.log.notice("VCP 0x\(String(code, radix: 16), privacy: .public) read on \(self.port, privacy: .public): \(sawNull ? "refused (null message)" : "no valid reply", privacy: .public)")
-            return result
+            return (result, silent)
         }
     }
 
@@ -145,19 +178,33 @@ final class DDCDevice: DisplayDevice, @unchecked Sendable {
     }
 
     func readInput() -> DDCReadResult {
-        if inputProtocol == .gigabyte { return read(VCP.gigabyteVendor, subCode: VCP.gigabyteSource) }
-        let res = read(VCP.inputSource); if case .value(let cur, let max) = res { return .value(current: cur & 0xFF, max: max) }; return res
+        let res: DDCReadResult
+        switch inputProtocol {
+        case .gigabyte: return read(VCP.gigabyteVendor, subCode: VCP.gigabyteSource)
+        case .mccs: res = read(VCP.inputSource)
+        case .lg:
+            // The LG HDR 4K this was written for doesn't answer; a model that does gets its switches confirmed.
+            guard !Self.unansweredLGReads.contains(baseKey) else { return .failed }
+            let r = readReportingSilence(VCP.lgInput, attempts: 2, address: Self.lgDataAddress); res = r.result
+            // A timeout (the monitor left this Mac) says nothing about the model: only a reply that wasn't one does.
+            if case .value = res {} else if !r.silent { Self.unansweredLGReads.insert(baseKey) }
+        }
+        if case .value(let cur, let max) = res { return .value(current: cur & 0xFF, max: max) }; return res
     }
 
     @discardableResult func writeInput(_ code: UInt16) -> WriteResult {
         transaction.withLock {
-            silent = false; let low = UInt8(truncatingIfNeeded: code)
-            let payload: [UInt8] = inputProtocol == .mccs ? [0x03, VCP.inputSource, UInt8(code >> 8), low] : [0x03, VCP.gigabyteVendor, VCP.gigabyteSource, 0x00, low]
-            return Self.sendTwice(send: { send(payload) }, pause: { usleep($0) })
+            silent = false; let high = UInt8(code >> 8), low = UInt8(truncatingIfNeeded: code)
+            let (payload, address): ([UInt8], UInt32) = switch inputProtocol {
+            case .mccs: ([0x03, VCP.inputSource, high, low], Self.dataAddress)
+            case .gigabyte: ([0x03, VCP.gigabyteVendor, VCP.gigabyteSource, 0x00, low], Self.dataAddress)
+            case .lg: ([0x03, VCP.lgInput, high, low], Self.lgDataAddress)
+            }
+            return Self.sendTwice(send: { send(payload, address: address) }, pause: { usleep($0) })
         }
     }
 
-    func capabilities() -> String? { transaction.withLock { silent ? nil : Self.readCapabilities(send: send, receive: receive, pause: { usleep($0) }) } }
+    func capabilities() -> String? { transaction.withLock { silent ? nil : Self.readCapabilities(send: { send($0) }, receive: { receive($0) }, pause: { usleep($0) }) } }
 
     static func readCapabilities(send: ([UInt8]) -> SendResult, receive: (Int) -> ReceiveResult, pause: (UInt32) -> Void) -> String? {
         var bytes: [UInt8] = [], offset = 0, failures = 0
@@ -192,16 +239,33 @@ enum InputNames {
     ]
     static let common: [UInt16] = [0x0F, 0x10, 0x11, 0x12, 0x13, 0x1B]
     static let gigabyte: [UInt16: String] = [0: "HDMI 1", 1: "HDMI 2", 2: "DisplayPort", 3: "USB-C"]
+    /// LG's VCP 0xF4 values (m1ddc's `input-alt`). A USB-C port takes 0xD1 on some models, 0xD2 on others.
+    static let lg: [UInt16: String] = [0x90: "HDMI 1", 0x91: "HDMI 2", 0xD0: "DisplayPort 1", 0xD1: "DisplayPort 2 / USB-C", 0xD2: "USB-C"]
+    /// Standard code -> LG value, for the ports that map one to one (USB-C doesn't: 0xD1 or 0xD2 by model).
+    static let lgForMCCS: [UInt16: UInt16] = [0x0F: 0xD0, 0x10: 0xD1, 0x11: 0x90, 0x12: 0x91]
+    static func table(for proto: InputProtocol) -> [UInt16: String] {
+        switch proto { case .mccs: standard; case .gigabyte: gigabyte; case .lg: lg }
+    }
     static func defaults(for proto: InputProtocol) -> [InputLabel] {
-        proto == .mccs ? common.map { InputLabel(code: $0, name: name($0)) } : gigabyte.sorted { $0.key < $1.key }.map { InputLabel(code: $0.key, name: $0.value) }
+        (proto == .mccs ? common : table(for: proto).keys.sorted()).map { InputLabel(code: $0, name: name($0, protocol: proto)) }
     }
     static func name(_ code: UInt16, protocol proto: InputProtocol = .mccs) -> String {
-        proto == .mccs ? (standard[code] ?? String(localized: "Input \(String(format: "0x%02X", code))")) : (gigabyte[code] ?? String(localized: "Input \(code)"))
+        table(for: proto)[code] ?? (proto == .gigabyte ? String(localized: "Input \(code)") : String(localized: "Input \(String(format: "0x%02X", code))"))
     }
     static func gigabyteValue(forMCCS code: UInt16) -> UInt16? { [0x11: 0, 0x12: 1, 0x0F: 2, 0x10: 2, 0x1B: 3][code] }
+    /// The same port's code in another protocol, or nil when there is no clear one.
+    static func translate(_ code: UInt16, from old: InputProtocol, to new: InputProtocol) -> UInt16? {
+        switch (old, new) {
+        case _ where old == new: code
+        case (.mccs, .gigabyte): gigabyteValue(forMCCS: code)
+        case (.mccs, .lg): lgForMCCS[code]
+        case (.lg, .mccs): lgForMCCS.first { $0.value == code }?.key
+        default: nil
+        }
+    }
     static func hex(_ code: UInt16, protocol proto: InputProtocol = .mccs) -> String { proto == .gigabyte ? "GB \(code)" : String(format: "0x%02X", code) }
 }
 
 struct LiveDisplaySource: DisplaySource {
-    func scan() -> DisplayScan { let d = DDCDevice.enumerate(); return DisplayScan(devices: d, inventory: .current(ddcCount: d.count)) }
+    func scan(chosen: [String: InputProtocol]) -> DisplayScan { let d = DDCDevice.enumerate(chosen: chosen); return DisplayScan(devices: d, inventory: .current(ddcCount: d.count)) }
 }

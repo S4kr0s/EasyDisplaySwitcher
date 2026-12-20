@@ -5,7 +5,8 @@ protocol DisplayDevice: AnyObject, Sendable {
     var baseKey: String { get }; var productName: String { get }; var port: String { get }; var inputProtocol: InputProtocol { get }
     func readInput() -> DDCReadResult; func writeInput(_ code: UInt16) -> WriteResult; func capabilities() -> String?
 }
-protocol DisplaySource: Sendable { func scan() -> DisplayScan }
+/// `chosen`: switching methods the user picked, by display key (see `Config.chosenProtocols`).
+protocol DisplaySource: Sendable { func scan(chosen: [String: InputProtocol]) -> DisplayScan }
 extension DisplayDevice { var flightKey: String { DisplayKeys.qualified(baseKey, port: port) } }
 struct DisplayScan { var devices: [any DisplayDevice]; var inventory: DisplayInventory }
 

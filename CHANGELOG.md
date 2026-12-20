@@ -2,6 +2,10 @@
 
 All notable changes to EasyDisplaySwitcher are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- LG monitors that ignore the standard input command can switch with LG's alternate one (VCP 0xF4): pick it as the switching method in Settings → Displays. Contributed by Marcel Gongora.
+
 ## 1.1.0
 
 - Coalesced display discovery and config writes, hardened DDC/CI and Settings bindings, and eliminated runtime crash hazards.
