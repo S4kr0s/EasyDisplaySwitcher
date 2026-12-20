@@ -2,6 +2,11 @@
 
 All notable changes to EasyDisplaySwitcher are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 1.1.0
+
+- Coalesced display discovery and config writes, hardened DDC/CI and Settings bindings, and eliminated runtime crash hazards.
+- Updated `EasyKit` to 1.0.1 for lower idle CPU, smaller memory footprint, and deferred updater startup.
+
 ## 1.0.0
 
 First public release, free and open source under the GPL-3.0.
