@@ -181,7 +181,7 @@ import Testing
         // A silent monitor on a fresh config: its capabilities probe times out, then its input is read.
         let device = DDCDevice(key: "DEL-1-1", productName: "Monitor", port: "dispext0", vendor: "DEL", service: NSObject())
         var sends = 0
-        device.testTransport = (send: { _ in sends += 1; return .timedOut }, receive: { _ in .timedOut })
+        device.testTransport = (send: { _, _ in sends += 1; return .timedOut }, receive: { _, _ in .timedOut })
         #expect(device.capabilities() == nil)
         guard case .failed = device.readInput() else { Issue.record("expected .failed"); return }
         #expect(sends == 1) // one multi-second timeout on the shared queue, not two

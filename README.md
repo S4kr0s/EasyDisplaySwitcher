@@ -109,6 +109,12 @@ They ignore the standard input command (VCP `0x60`) even though they report it. 
 recognises `GBT` displays and uses Gigabyte's vendor command instead (VCP `0xE0`, sub-code `0x2D`:
 `0` HDMI 1, `1` HDMI 2, `2` DisplayPort, `3` USB-C).
 
+### My LG monitor doesn't switch.
+
+Many newer LG monitors ignore VCP `0x60` and switch only on LG's command (VCP `0xF4` from source address
+`0x50`, like m1ddc's `input-alt`). Pick **LG alternate (VCP 0xF4)** as the **Switching method** in
+**Settings → Displays**. These monitors can't report their input, so the menu can't show which one is active.
+
 ### A preset shortcut doesn't work.
 
 EasyDisplaySwitcher warns when two presets share a shortcut or macOS reserves it. Carbon doesn't

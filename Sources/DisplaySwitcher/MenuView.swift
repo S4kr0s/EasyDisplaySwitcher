@@ -59,7 +59,7 @@ private struct DisplaySection: View {
     var body: some View {
         let current = display.status.input, inputs = state.visibleInputs(for: display.id)
         MenuSection(title: state.displayName(display.id), symbol: "display") {
-            if display.status == .refused || display.status == .failed {
+            if display.status == .refused || display.status == .failed, state.inputProtocol(of: display.id).reportsInput {
                 Text("This monitor doesn’t report its input. You can still send a switch command.").hint(warning: true)
             } else if display.status == .reading {
                 Text("Reading input…").hint()
