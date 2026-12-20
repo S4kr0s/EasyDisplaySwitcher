@@ -1,13 +1,29 @@
 #!/bin/bash
-# Tests the release helper scripts with stubs. Usage: scripts/test-release-scripts.sh
+# Tests the release helper scripts with stubs.
+# Usage: scripts/test-release-scripts.sh [--skip-signing] [--tap FILE]
+#   The signed branch (build.sh --release --no-notarize) needs a Developer ID Application identity in the keychain.
+#   Without one the run fails, unless --skip-signing says on purpose that it is left out; it is then reported as
+#   skipped, in the summary too. --tap FILE also writes every result to FILE as TAP 13 (the plan comes last).
 set -uo pipefail
+skip_signing= tap=/dev/null
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --skip-signing) skip_signing=1 ;;
+    --tap) [[ $# -ge 2 ]] || { echo "--tap needs a file" >&2; exit 2; }; tap=$2; shift ;;
+    *) echo "usage: $0 [--skip-signing] [--tap FILE]" >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ $tap == /* || $tap == /dev/null ]] || tap="$(pwd)/$tap"
 cd "$(dirname "$0")/.."
 root=$(pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-failures=0
-pass() { echo "ok   $1"; }
-bad() { echo "FAIL $1"; failures=$((failures + 1)); }
+echo "TAP version 13" > "$tap"
+failures=0 skipped=0 skip_names=
+pass() { echo "ok   $1"; echo "ok - $1" >> "$tap"; }
+bad() { echo "FAIL $1"; echo "not ok - $1" >> "$tap"; failures=$((failures + 1)); }
+skip() { echo "skip $1 ($2)"; echo "ok - $1 # SKIP $2" >> "$tap"; skipped=$((skipped + 1)); skip_names+="  skipped: $1 ($2)"$'\n'; }
 expect() { # expect <name> <expected exit: 0|nonzero> <command…>
   local name=$1 want=$2; shift 2
   "$@" > "$work/out" 2>&1; local got=$?
@@ -278,7 +294,14 @@ elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"Developer 
   dist_kept() { diff "$work/dist-before" <(dist_manifest); }
   expect "build.sh --release --no-notarize leaves the rest of dist/ (feed, archives, staged app) as it was" 0 dist_kept
   restore_unnotarized
-else echo "skip build.sh --release --no-notarize (no Developer ID identity)"; fi
+elif [[ -n $skip_signing ]]; then
+  skip "build.sh --release --no-notarize writes the unnotarized archive" "no Developer ID identity, --skip-signing"
+  skip "build.sh --release --no-notarize leaves the rest of dist/ (feed, archives, staged app) as it was" \
+    "no Developer ID identity, --skip-signing"
+else
+  bad "build.sh --release --no-notarize writes the unnotarized archive"
+  echo "     no Developer ID Application identity in the keychain; pass --skip-signing to leave it out on purpose"
+fi
 # A failed rerun must leave an earlier release in dist/: the staple check runs before the feed is written, and the
 # zip reaches dist/ only after both.
 zip_order() {
@@ -458,6 +481,8 @@ FEED
   if grep -q "v1.0.0" "$g/appcast-other.xml"; then bad "a refused feed is not written"; else pass "a refused feed is not written"; fi
 else bad "make throwaway keys"; cat "$g/keys"; fi
 
+echo "1..$(grep -cE '^(not )?ok ' "$tap")" >> "$tap"
 echo
-if (( failures )); then echo "$failures failed"; exit 1; fi
-echo "all release script tests passed"
+printf '%s' "$skip_names"
+if (( failures )); then echo "$failures failed$( (( skipped )) && echo ", $skipped skipped")"; exit 1; fi
+if (( skipped )); then echo "release script tests passed, $skipped skipped"; else echo "all release script tests passed"; fi
