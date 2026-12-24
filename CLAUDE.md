@@ -25,7 +25,3 @@ SwiftPM executable (macOS 15+, Apple Silicon) that switches monitor inputs over 
 - State lives in `~/Library/Application Support/EasyDisplaySwitcher/config.json` (other bundle IDs: a folder named
   after the ID); remove it to test a first launch. Data of the old `com.philipp.DisplaySwitcher` app is migrated then.
 - A tag `v<VERSION>` runs `.github/workflows/release.yml` in the protected `release` environment.
-
-<!-- tix:agents:begin -->
-tix holds this repo's tickets. Use it only when Philipp mentions tix or a ticket, or in a tix run (`TIX_RUN` or `TIX_BATCH` set, or a folder under `~/Projects/.tix-wt`); otherwise work on a branch with a PR to main. In a tix run, run `tix claim <id>`; it prints your steps. Coordinators: `tix procedure coordinator --project EDS`.
-<!-- tix:agents:end -->
